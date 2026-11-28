@@ -6,246 +6,24 @@ vi.mock('@anthropic-ai/sdk', () => import('./test-support/anthropic-sdk.js'));
 vi.mock('@anthropic-ai/vertex-sdk', () => import('./test-support/anthropic-vertex-sdk.js'));
 vi.mock('openai', () => import('./test-support/openai-sdk.js'));
 vi.mock('@google/genai', () => import('./test-support/google-genai.js'));
+vi.mock('./claude-cli/session.js', () => import('./test-support/claude-session.js'));
 vi.mock('node:child_process', () => import('./test-support/claude-child.js'));
 
-import { anthropicStream, messageStream } from './test-support/anthropic-sdk.js';
-import { vertexStream } from './test-support/anthropic-vertex-sdk.js';
-import {
-  chatCompletionsCreate as compatCreate,
-  completion,
-  response,
-  responsesCreate,
-  toolCall,
-} from './test-support/openai-sdk.js';
-import { generateContent, geminiReply } from './test-support/google-genai.js';
-import { fakeClaudeChild, spawn } from './test-support/claude-child.js';
-import * as anthropic from './anthropic/index.js';
-import * as vertex from './vertex/index.js';
-import * as claudeCli from './claude-cli/index.js';
-import * as samba from './samba/index.js';
-import * as mistral from './mistral/index.js';
-import * as vertexOpenAI from './vertex-openai/index.js';
-import * as deepseek from './deepseek/index.js';
+import { SITES, TOOL, siteNamed, type Reply } from './test-support/sites.js';
 import * as google from './google/index.js';
-import * as openai from './openai/index.js';
-import { EmptyResponseError, type ChatOptions, type StopKind, type ToolDef } from './index.js';
+import { classifyLlmError, EmptyResponseError } from './index.js';
 
-/** What one fake reply carries: the provider's word, `incomplete_details.reason`
- * on `/openai`, whether it has text, and whether it calls a tool. */
-interface Reply {
-  word?: string;
-  reason?: string;
-  text?: boolean;
-  calls?: boolean;
-}
+const CHATS = SITES.filter((s) => s.call === 'chat' && s.stops !== undefined);
 
-const TOOL: ToolDef = {
-  name: 'lookup',
-  description: 'd',
-  input_schema: { type: 'object', properties: {} },
-};
-const USAGE = { input_tokens: 1, output_tokens: 1 };
-
-/** `/anthropic` and `/vertex` answer with the same message. */
-function anthropicReply(r: Reply) {
-  const content = [
-    ...(r.text === false ? [] : [{ type: 'text', text: 'ok' }]),
-    ...(r.calls ? [{ type: 'tool_use', id: 't1', name: 'lookup', input: {} }] : []),
-  ];
-  const meta = { id: 'msg', model: 'm' };
-  for (const stream of [anthropicStream, vertexStream]) {
-    stream.mockReturnValue(messageStream(content, r.word, USAGE, meta));
-  }
-}
-
-function compatReply(r: Reply) {
-  compatCreate.mockResolvedValue(
-    completion({
-      id: 'c',
-      model: 'm',
-      content: r.text === false ? '' : 'ok',
-      toolCalls: r.calls ? [toolCall('lookup', '{}', 't1')] : undefined,
-      finishReason: r.word,
-      usage: { prompt_tokens: 1, completion_tokens: 1 },
-    })
-  );
-}
-
-function responsesReply(r: Reply) {
-  responsesCreate.mockResolvedValue(
-    response({
-      id: 'resp',
-      model: 'm',
-      outputText: r.text === false ? '' : 'ok',
-      status: r.word,
-      incompleteDetails: r.reason === undefined ? null : { reason: r.reason },
-      usage: { input_tokens: 1, output_tokens: 1 },
-    })
-  );
-}
-
-function googleReply(r: Reply) {
-  generateContent.mockResolvedValue(
-    geminiReply({
-      text: r.text === false ? '' : 'ok',
-      finishReason: r.word,
-      parts: [],
-      functionCalls: r.calls ? [{ name: 'lookup', args: {} }] : undefined,
-      usage: {},
-    })
-  );
-}
-
-function cliReply(r: Reply) {
-  spawn.mockImplementation((_cmd: string, args: string[]) => {
-    const { child } = fakeClaudeChild();
-    const out = args.includes('--version')
-      ? '2.1.0 (Claude Code)'
-      : [
-          { type: 'system', subtype: 'init', tools: [], mcp_servers: [] },
-          { type: 'result', result: 'ok', stop_reason: r.word, usage: USAGE },
-        ]
-          .map((e) => JSON.stringify(e) + '\n')
-          .join('');
-    queueMicrotask(() => {
-      child.stdout.emit('data', Buffer.from(out));
-      child.emit('close', 0, null);
-    });
-    return child;
-  });
-}
-
-const BASE: ChatOptions = {
-  systemPrompt: 's',
-  turns: [{ role: 'user', content: 'go' }],
-  model: 'm',
-};
-const KEYED = { ...BASE, apiKey: 'k' };
-
-interface Adapter {
-  name: string;
-  reply: (r: Reply) => void;
-  chat: (o: ChatOptions) => Promise<{ stopReason: string; stopKind: StopKind }>;
-  chatWithTools?: (
-    o: ChatOptions & { tools: ToolDef[] }
-  ) => Promise<{ stopReason: string; stopKind: StopKind }>;
-  options: ChatOptions;
-  /** Whether its `chat` throws {@link EmptyResponseError}. */
-  throwsEmpty: boolean;
-}
-
-const ADAPTERS = {
-  anthropic: {
-    name: '/anthropic',
-    reply: anthropicReply,
-    ...anthropic,
-    options: KEYED,
-    throwsEmpty: true,
-  },
-  vertex: { name: '/vertex', reply: anthropicReply, ...vertex, options: BASE, throwsEmpty: true },
-  claudeCli: {
-    name: '/claude-cli',
-    reply: cliReply,
-    chat: claudeCli.chat,
-    options: BASE,
-    throwsEmpty: false,
-  },
-  samba: { name: '/samba', reply: compatReply, ...samba, options: KEYED, throwsEmpty: true },
-  mistral: { name: '/mistral', reply: compatReply, ...mistral, options: KEYED, throwsEmpty: true },
-  vertexOpenAI: {
-    name: '/vertex-openai',
-    reply: compatReply,
-    ...vertexOpenAI,
-    options: BASE,
-    throwsEmpty: true,
-  },
-  deepseek: {
-    name: '/deepseek',
-    reply: compatReply,
-    ...deepseek,
-    options: KEYED,
-    throwsEmpty: true,
-  },
-  google: { name: '/google', reply: googleReply, ...google, options: KEYED, throwsEmpty: true },
-  openai: { name: '/openai', reply: responsesReply, ...openai, options: KEYED, throwsEmpty: true },
-} satisfies Record<string, Adapter>;
-const ALL: Adapter[] = Object.values(ADAPTERS);
-
-/** The map, a row for each provider word: [word, kind], or
- * [status, incomplete reason, kind] on `/openai`. */
-const ANTHROPIC_ROWS: [string, StopKind][] = [
-  ['end_turn', 'finished'],
-  ['max_tokens', 'max_tokens'],
-  ['tool_use', 'tool_use'],
-  ['stop_sequence', 'stop_sequence'],
-  ['refusal', 'refused'],
-  ['pause_turn', 'other'],
-];
-const COMPAT_ROWS: [string, StopKind][] = [
-  ['stop', 'finished'],
-  ['length', 'max_tokens'],
-  ['tool_calls', 'tool_use'],
-  ['function_call', 'tool_use'],
-  ['content_filter', 'refused'],
-];
-const GOOGLE_ROWS: [string, StopKind][] = [
-  ['STOP', 'finished'],
-  ['MAX_TOKENS', 'max_tokens'],
-  ...(
-    ['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY'] as const
-  ).map((w): [string, StopKind] => [w, 'refused']),
-  ...(
-    [
-      'LANGUAGE',
-      'OTHER',
-      'MALFORMED_FUNCTION_CALL',
-      'UNEXPECTED_TOOL_CALL',
-      'TOO_MANY_TOOL_CALLS',
-      'FINISH_REASON_UNSPECIFIED',
-    ] as const
-  ).map((w): [string, StopKind] => [w, 'other']),
-];
-const OPENAI_ROWS: [string, string | undefined, StopKind][] = [
-  ['completed', undefined, 'finished'],
-  ['incomplete', 'max_output_tokens', 'max_tokens'],
-  ['incomplete', 'content_filter', 'refused'],
-  ['incomplete', undefined, 'other'],
-  ['incomplete', 'another', 'other'],
-  ['failed', undefined, 'other'],
-  ['cancelled', undefined, 'other'],
-  ['in_progress', undefined, 'other'],
-  ['queued', undefined, 'other'],
-];
-
-const rowsFor = (adapters: Adapter[], rows: [string, StopKind][]) =>
-  adapters.flatMap((a) => rows.map(([word, kind]) => ({ a, reply: { word } as Reply, kind })));
-
-const KIND_ROWS = [
-  ...rowsFor([ADAPTERS.anthropic, ADAPTERS.vertex, ADAPTERS.claudeCli], ANTHROPIC_ROWS),
-  ...rowsFor(
-    [ADAPTERS.samba, ADAPTERS.mistral, ADAPTERS.vertexOpenAI, ADAPTERS.deepseek],
-    COMPAT_ROWS
-  ),
-  ...rowsFor([ADAPTERS.google], GOOGLE_ROWS),
-  ...OPENAI_ROWS.map(([word, reason, kind]) => ({
-    a: ADAPTERS.openai as Adapter,
-    reply: { word, reason },
+const KIND_ROWS = CHATS.flatMap((site) =>
+  site.stops!.map(({ word, reason, kind }) => ({
+    site,
+    name: site.adapter,
+    label: [word, reason].filter(Boolean).join('/'),
+    reply: { word, reason } as Reply,
     kind,
-  })),
-];
-
-/** The word on each adapter whose kind is `max_tokens`: not `tool_use`, not
- * the `other` an error built without its second argument holds. */
-const CUT_OFF: Record<string, Reply> = {
-  '/anthropic': { word: 'max_tokens' },
-  '/vertex': { word: 'max_tokens' },
-  '/samba': { word: 'length' },
-  '/mistral': { word: 'length' },
-  '/vertex-openai': { word: 'length' },
-  '/deepseek': { word: 'length' },
-  '/google': { word: 'MAX_TOKENS' },
-  '/openai': { word: 'incomplete', reason: 'max_output_tokens' },
-};
+  }))
+);
 
 beforeEach(() => {
   vi.stubEnv('ANTHROPIC_VERTEX_PROJECT_ID', 'proj');
@@ -255,41 +33,39 @@ beforeEach(() => {
 });
 
 describe('stopKind', () => {
-  it.each(
-    KIND_ROWS.map((r) => ({
-      ...r,
-      name: r.a.name,
-      label: [r.reply.word, r.reply.reason].filter(Boolean).join('/'),
-    }))
-  )('$name chat: $label is $kind, and stopReason is the word sent', async ({ a, reply, kind }) => {
-    a.reply(reply);
-    expect(await a.chat(a.options)).toMatchObject({ stopReason: reply.word, stopKind: kind });
-  });
+  it.each(KIND_ROWS)(
+    '$name chat: $label is $kind, and stopReason is the word sent',
+    async ({ site, reply, kind }) => {
+      site.answer(reply);
+      expect(await site.invoke()).toMatchObject({ stopReason: reply.word, stopKind: kind });
+    }
+  );
 
-  it.each(ALL.filter((a) => a.chatWithTools).map((a) => ({ a, name: a.name })))(
-    '$name chatWithTools reads the same map',
-    async ({ a }) => {
-      a.reply(CUT_OFF[a.name]);
-      const result = await a.chatWithTools!({ ...a.options, tools: [TOOL] });
-      expect(result).toMatchObject({ stopReason: CUT_OFF[a.name].word, stopKind: 'max_tokens' });
+  it.each(SITES.filter((s) => s.call === 'chatWithTools' && s.cutOff !== undefined))(
+    '$adapter chatWithTools reads the same map',
+    async (site) => {
+      site.answer(site.cutOff!);
+      expect(await site.invoke()).toMatchObject({
+        stopReason: site.cutOff!.word,
+        stopKind: 'max_tokens',
+      });
     }
   );
 
   it("/claude-cli chat: a result that names no stop reason keeps stopReason 'end_turn' and is other", async () => {
-    ADAPTERS.claudeCli.reply({});
-    expect(await ADAPTERS.claudeCli.chat(ADAPTERS.claudeCli.options)).toMatchObject({
-      stopReason: 'end_turn',
-      stopKind: 'other',
-    });
+    const site = siteNamed('claude-cli.chat (one-shot)');
+    site.answer({});
+    expect(await site.invoke()).toMatchObject({ stopReason: 'end_turn', stopKind: 'other' });
   });
 
-  it.each(ALL.flatMap((a) => ['invented_word', ''].map((word) => ({ a, name: a.name, word }))))(
-    "$name chat: the unknown word '$word' is other, and nothing throws",
-    async ({ a, word }) => {
-      a.reply({ word });
-      expect(await a.chat(a.options)).toMatchObject({ stopReason: word, stopKind: 'other' });
-    }
-  );
+  it.each(
+    CHATS.flatMap((site) =>
+      ['invented_word', ''].map((word) => ({ site, name: site.adapter, word }))
+    )
+  )("$name chat: the unknown word '$word' is other, and nothing throws", async ({ site, word }) => {
+    site.answer({ word });
+    expect(await site.invoke()).toMatchObject({ stopReason: word, stopKind: 'other' });
+  });
 
   it.each([
     { call: 'chat', calls: false, kind: 'finished' },
@@ -299,20 +75,37 @@ describe('stopKind', () => {
   ] as const)(
     '/google $call: STOP with function calls $calls is $kind',
     async ({ call, calls, kind }) => {
-      googleReply({ word: 'STOP', calls });
-      const result = await google[call]({ ...KEYED, tools: [TOOL] });
+      siteNamed(`google.${call}`).answer({ word: 'STOP', calls });
+      const result = await google[call]({
+        systemPrompt: 's',
+        turns: [{ role: 'user', content: 'go' }],
+        apiKey: 'k',
+        tools: [TOOL],
+      });
       expect(result).toMatchObject({ stopReason: 'STOP', stopKind: kind });
     }
   );
 
-  // Its message, `name` and classification are held by each adapter's own test.
-  it.each(ALL.filter((a) => a.throwsEmpty).map((a) => ({ a, name: a.name })))(
-    '$name chat: an EmptyResponseError carries the word and its kind',
-    async ({ a }) => {
-      a.reply({ ...CUT_OFF[a.name], text: false });
-      const err = await a.chat(a.options).catch((e: unknown) => e);
+  it.each(CHATS.filter((s) => s.throwsEmpty))(
+    '$adapter chat: an EmptyResponseError carries the word and its kind',
+    async (site) => {
+      site.answer({ ...site.cutOff, text: false });
+      const err = await site.invoke().catch((e: unknown) => e);
       expect(err).toBeInstanceOf(EmptyResponseError);
-      expect(err).toMatchObject({ stopReason: CUT_OFF[a.name].word, stopKind: 'max_tokens' });
+      expect(err).toMatchObject({ stopReason: site.cutOff!.word, stopKind: 'max_tokens' });
+    }
+  );
+
+  it.each(CHATS.filter((s) => s.emptyMessage !== undefined))(
+    '$adapter chat: that EmptyResponseError’s message is $emptyMessage, its name is Error, and it classifies as an empty response',
+    async (site) => {
+      site.answer({ ...site.cutOff, text: false });
+      const err = (await site.invoke().catch((e: unknown) => e)) as Error;
+      expect({ message: err.message, name: err.name, classified: classifyLlmError(err) }).toEqual({
+        message: site.emptyMessage,
+        name: 'Error',
+        classified: { kind: 'empty-response', retryable: false },
+      });
     }
   );
 });

@@ -855,17 +855,6 @@ describe('claudeCli.chat', () => {
     ).rejects.toThrow(/could not verify the promised zero-built-in-tools property/);
   });
 
-  it('emits a model span to the registered sink with scope claudeCli.chat', async () => {
-    mockSuccessfulCall(streamOutput({ result: 'ok' }));
-    const spans: ModelSpan[] = [];
-    setModelSpanSink((s) => spans.push(s));
-
-    await chat({ systemPrompt: 'sys', turns: [{ role: 'user', content: 'q' }] });
-
-    expect(spans).toHaveLength(1);
-    expect(spans[0]).toMatchObject({ scope: 'claudeCli.chat', provider: PROVIDER });
-  });
-
   it('fires onUsage with the shaped usage record', async () => {
     mockSuccessfulCall(streamOutput({ usage: { input_tokens: 7, output_tokens: 3 } }));
     const onUsage = vi.fn<(u: TokenUsage) => Promise<void>>(async () => {});

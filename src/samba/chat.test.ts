@@ -9,8 +9,8 @@ import {
   textCompletion,
   toolCallCompletion,
 } from '../test-support/openai-sdk.js';
-import { chat, chatWithTools, chatWithToolLoop } from './index.js';
-import { setModelSpanSink, type ModelSpan } from '../index.js';
+import { chatWithToolLoop } from './index.js';
+import { setModelSpanSink } from '../index.js';
 
 const TOOL = {
   name: 'record',
@@ -21,70 +21,6 @@ const TOOL = {
 describe('samba — model-span emission', () => {
   beforeEach(() => mockCreate.mockReset());
   afterEach(() => setModelSpanSink(null));
-
-  it('chat emits a model span to the registered sink with scope samba.chat', async () => {
-    mockCreate.mockResolvedValue(textCompletion('hello'));
-    const spans: ModelSpan[] = [];
-    setModelSpanSink((s) => spans.push(s));
-
-    await chat({
-      systemPrompt: 'sys',
-      turns: [{ role: 'user', content: 'q' }],
-      apiKey: 'sk-test',
-    });
-
-    expect(spans).toHaveLength(1);
-    expect(spans[0]).toMatchObject({
-      scope: 'samba.chat',
-      provider: 'samba',
-      route: 'api-key',
-      inputTokens: 12,
-      outputTokens: 8,
-    });
-  });
-
-  it('chatWithTools emits a model span with scope samba.chatWithTools', async () => {
-    mockCreate.mockResolvedValue(toolCallCompletion());
-    const spans: ModelSpan[] = [];
-    setModelSpanSink((s) => spans.push(s));
-
-    await chatWithTools({
-      systemPrompt: 'sys',
-      turns: [{ role: 'user', content: 'go' }],
-      tools: [TOOL],
-      apiKey: 'sk-test',
-    });
-
-    expect(spans).toHaveLength(1);
-    expect(spans[0]).toMatchObject({
-      scope: 'samba.chatWithTools',
-      provider: 'samba',
-      route: 'api-key',
-      inputTokens: 10,
-      outputTokens: 5,
-    });
-  });
-
-  it('chatWithToolLoop emits one span per iteration with scope samba.chatWithToolLoop', async () => {
-    mockCreate
-      .mockResolvedValueOnce(toolCallCompletion())
-      .mockResolvedValueOnce(textCompletion('done'));
-    const spans: ModelSpan[] = [];
-    setModelSpanSink((s) => spans.push(s));
-
-    await chatWithToolLoop({
-      systemPrompt: 'sys',
-      turns: [{ role: 'user', content: 'go' }],
-      tools: [TOOL],
-      executor: async () => 'recorded',
-      apiKey: 'sk-test',
-    });
-
-    expect(spans).toHaveLength(2); // one per underlying model call
-    expect(spans.map((s) => s.scope)).toEqual(['samba.chatWithToolLoop', 'samba.chatWithToolLoop']);
-    expect(spans.every((s) => s.provider === 'samba')).toBe(true);
-    expect(spans.every((s) => s.route === 'api-key')).toBe(true);
-  });
 
   it('a throwing sink is fail-soft — the tool loop completes with an unaffected result', async () => {
     mockCreate
