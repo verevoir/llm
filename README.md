@@ -278,6 +278,9 @@ stand apart: `/google` has retries of its own (three, on the same waits, for a
 429, 500, 503 or a transient gRPC error, with no abort during a wait, and
 ignoring `maxRetries`), and `/claude-cli` makes none (and ignores `maxRetries`).
 
+The table and the figures of the four rules are for a call that leaves
+`maxRetries` out; what a call that gives it is held to is under **The bounds**.
+
 | A request that fails with                                                  | Is sent       |
 | -------------------------------------------------------------------------- | ------------- |
 | HTTP 408, 409 or 429                                                       | up to 4 times |
@@ -296,7 +299,7 @@ The policy is four rules, each true of every call (in `chatWithToolLoop`, of
 each request of the loop separately):
 
 1. **Requests.** A request is sent once and, while it keeps failing in a retried
-   way, up to 3 times more: 4 requests at most, whatever the failures (fewer when the call gives `maxRetries`).
+   way, up to 3 times more: 4 requests at most, whatever the failures.
 2. **Waits.** A failure that is not a request timeout is retried after the next
    unused wait, in order: 5 seconds, then 30, then 120.
 3. **A request timeout** is retried at once, with no wait, and at most 2 of a
@@ -317,13 +320,16 @@ each request of the loop separately):
   `/mistral` and `/vertex-openai`, on `chat`, `chatWithTools` and every
   request of `chatWithToolLoop`, its final call included. `/google` and
   `/claude-cli` accept it and ignore it.
-- **The bounds.** From the rules, every call, whatever mix of failures it meets,
-  makes at most 4 requests, waits at most 155 seconds in all (2 minutes 35
-  seconds), and meets at most 3 request timeouts. Each is reached. A request
-  that fails every time with a status or a connection failure is given up after
-  4 requests and 155 seconds of waiting, plus the time the requests themselves
-  take. A request that is never answered is given up after 3 requests and 30
-  minutes, with no waiting between them.
+- **The bounds.** From the rules, a call that leaves `maxRetries` out, whatever
+  mix of failures it meets, makes at most 4 requests, waits at most 155 seconds
+  in all (2 minutes 35 seconds), and meets at most 3 request timeouts. Each is
+  reached. Its request that fails every time with a status or a connection
+  failure is given up after 4 requests and 155 seconds of waiting, plus the time
+  the requests themselves take; one that is never answered is given up after 3
+  requests and 30 minutes, with no waiting between them. A call that gives
+  `maxRetries` N makes at most 1 + N requests, waits in all at most the first N
+  waits of the list, and meets at most 1 + min(2, N) request timeouts, so its
+  request that is never answered is given up after that many requests.
 - **`onRetry`** is called once before each retry, with `attempt` counting from
   1, `maxAttempts` (the most retries a call makes: 3), or the call's `maxRetries`
   when it gives one, `delayMs` (the wait; 0

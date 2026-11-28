@@ -325,14 +325,18 @@ requests, whatever the failures; (2) a failure that is not a request timeout
 is retried after the next unused wait, in order: 5 seconds, then
 30, then 120; (3) a request timeout is retried at once, with no wait, and at
 most 2 of a call's retries follow a timeout; (4) nothing else is retried, and
-an abort ends a wait and stops retrying. The bounds, for every call, whatever
+an abort ends a wait and stops retrying. The figures of the rules are for a
+call that leaves `maxRetries` out, as are these bounds, whatever
 mix of failures it meets: at most 4 requests, at most 155 seconds of waiting
 in all, at most 3 request timeouts. Each is reached: a request that fails
 every time with a status or a connection failure is given up after 4 requests
 and 155 seconds of waiting, plus the requests' own time; one that is never
 answered runs each request to the SDK's 10-minute timeout and is given up
 after 3 requests, 30 minutes (a whole request given `wholeRequestTimeoutMs`
-runs each request to that instead: 3 requests, 3 × that timeout). `onRetry` is called once before each retry
+runs each request to that instead: 3 requests, 3 × that timeout). A call that
+gives `maxRetries` N makes at most 1 + N requests, waits in all at most the
+first N waits, and meets at most 1 + min(2, N) request timeouts, so one never
+answered is given up after that many requests. `onRetry` is called once before each retry
 (`attempt` from 1, `maxAttempts` 3 (the call's `maxRetries` when given), `delayMs` the wait, 0 after a request
 timeout, `reason`).
 An aborted `abortSignal` stops the policy: no request is started once it is

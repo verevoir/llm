@@ -852,6 +852,13 @@ describe('the figures the README states are those of the constants', () => {
     );
   });
 
+  it('the bounds of a call that gives maxRetries', () => {
+    expectReadmeToState(
+      `A call that gives \`maxRetries\` N makes at most 1 + N requests, waits in all at most ` +
+        `the first N waits of the list, and meets at most 1 + min(${TIMEOUT_RETRIES}, N) request timeouts`
+    );
+  });
+
   it('what onRetry is told is allowed', () => {
     expectReadmeToState(
       `\`maxAttempts\` (the most retries a call makes: ${RETRY_BACKOFFS_MS.length})`
