@@ -32,6 +32,7 @@ import {
   type ToolDef,
   type ToolUse,
   type TokenUsage,
+  type UsageCountName,
   type Turn,
   EmptyResponseError,
 } from '../index.js';
@@ -331,6 +332,8 @@ interface CallResult {
      * see {@link TokenUsage.cacheCreationEphemeral5mInputTokens}. */
     cacheCreationEphemeral5mInputTokens?: number;
     cacheCreationEphemeral1hInputTokens?: number;
+    /** The counts the reply did not carry — see {@link TokenUsage.unreported}. */
+    unreported?: readonly UsageCountName[];
   };
   stopReason: string;
   /** The message id (`msg_...`). */
@@ -465,6 +468,21 @@ async function sendRequest(
   });
 }
 
+/** Each {@link UsageCountName} with the provider usage field that carries it,
+ * in declared order — the one place the order of `unreported` lives. The
+ * type check fails if a name is missing here. */
+const USAGE_COUNT_FIELDS = [
+  ['inputTokens', 'input_tokens'],
+  ['outputTokens', 'output_tokens'],
+  ['cacheCreationInputTokens', 'cache_creation_input_tokens'],
+  ['cacheReadInputTokens', 'cache_read_input_tokens'],
+] as const satisfies readonly (readonly [UsageCountName, string])[];
+
+/** Compile-time check that the table names every {@link UsageCountName}. */
+type MissingUsageCountNames = Exclude<UsageCountName, (typeof USAGE_COUNT_FIELDS)[number][0]>;
+const usageCountTableIsComplete: [MissingUsageCountNames] extends [never] ? true : false = true;
+void usageCountTableIsComplete;
+
 /** The result of one reply and the span's outcome for it, read the same way
  * whether the reply was streamed or sent whole. `requestId` is the response's
  * `request-id` header as the SDK gives it: `_request_id` on an awaited
@@ -493,10 +511,12 @@ function readMessage(
     }
   }
 
-  // The SDK's stable Usage type has cache fields as `number | null`;
-  // the beta variants have them as plain numbers. Null-coalesce to 0
-  // either way so the rollup is well-formed.
+  // A count the provider left out (missing or null) is 0 in the number
+  // fields and named in `unreported`; a reported 0 is not named.
   const u = final.usage;
+  const unreported = USAGE_COUNT_FIELDS.filter(([, field]) => u[field] == null).map(
+    ([name]) => name
+  );
   const cacheCreation = (u as unknown as { cache_creation?: CacheCreationBreakdown })
     .cache_creation;
   const result: CallResult = {
@@ -510,6 +530,7 @@ function readMessage(
       cacheReadInputTokens: u.cache_read_input_tokens ?? 0,
       cacheCreationEphemeral5mInputTokens: cacheCreation?.ephemeral_5m_input_tokens,
       cacheCreationEphemeral1hInputTokens: cacheCreation?.ephemeral_1h_input_tokens,
+      ...(unreported.length > 0 ? { unreported } : {}),
     },
     stopReason: final.stop_reason ?? '',
     responseId: final.id,
@@ -561,7 +582,8 @@ function shapeUsage(
  * 5m/1h cache-write split stays `undefined` until a call actually reports
  * it — see {@link TokenUsage.cacheCreationEphemeral5mInputTokens}'s
  * "undefined when absent" contract: a sum defaulting to 0 would claim
- * "reported zero" for calls that never saw the field. */
+ * "reported zero" for calls that never saw the field. `unreported` likewise
+ * starts absent and becomes the union of the calls' lists. */
 type UsageCounts = CallResult['rawUsage'];
 
 function emptyUsageCounts(): UsageCounts {
@@ -588,6 +610,13 @@ function addUsageCounts(total: UsageCounts, call: UsageCounts): void {
   if (call.cacheCreationEphemeral1hInputTokens !== undefined) {
     total.cacheCreationEphemeral1hInputTokens =
       (total.cacheCreationEphemeral1hInputTokens ?? 0) + call.cacheCreationEphemeral1hInputTokens;
+  }
+  if (call.unreported !== undefined) {
+    const seen = total.unreported ?? [];
+    // A new array: `call.unreported` is also the list that call's onUsage got.
+    total.unreported = USAGE_COUNT_FIELDS.map(([name]) => name).filter(
+      (name) => seen.includes(name) || call.unreported!.includes(name)
+    );
   }
 }
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.50.0] — 2026-11-28
+
+**`TokenUsage.unreported` names the token counts a provider's reply did not carry**, on `@verevoir/llm/anthropic` and `/vertex`, so a count the provider left out can be told from one it reported as 0. `UsageCountName`, the type of its entries, is exported.
+
+- **The rule.** A count whose usage field is missing or `null` is listed and its number field stays 0; a count reported as 0 is not listed. The list is in `UsageCountName` order with no duplicates, and the member is absent, not `[]`, when all four counts were reported.
+- **Sums.** A `chat` continued after a progress-only reply and `chatWithToolLoop` list every count any of their calls left out; each call's `onUsage` lists only its own.
+- **Which adapters.** `/anthropic` and `/vertex`, on `chat`, `chatWithTools` and `chatWithToolLoop`, streamed or whole. No other adapter sets it; there its absence means "not examined".
+- **Unchanged.** The four number fields, the telemetry span and the price book.
+
 ## [0.49.0] — 2026-11-28
 
 **`ChatOptions.stream: false` asks `@verevoir/llm/anthropic` and `/vertex` for the reply as one whole response instead of a stream**, for a proxy or transport that does not carry server-sent events. The default is `true`: a caller who does not set it gets a stream, with the differences listed under "A call that does not set `stream`" below.
