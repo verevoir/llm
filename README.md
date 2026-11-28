@@ -596,8 +596,9 @@ differs:
   `inputTokens` is `prompt_tokens` less any cached tokens, and
   `cacheReadInputTokens` is `prompt_tokens_details.cached_tokens` when the
   endpoint reports it. When it reports none (the member is absent or `null`)
-  the count is `0`, as on the other OpenAI-compatible adapters: `TokenUsage`
-  cannot say "not reported". `cacheCreationInputTokens` is always `0`.
+  the count is `0`, as on the other OpenAI-compatible adapters, and this
+  adapter does not set `unreported`, so its absence here means "not
+  examined". `cacheCreationInputTokens` is always `0`.
   Reasoning tokens are counted within `outputTokens`: where the response's
   `total_tokens` equals prompt + completion + reasoning, the endpoint reported
   them apart from `completion_tokens` and they are added; otherwise
@@ -636,6 +637,19 @@ back-compat but `@deprecated` — use `createPriceBook` instead. The
 `extraction`) so rollups can break down "spent X on reasoning + Y on extraction"
 natively.
 
+**Counts a provider did not report (`TokenUsage.unreported`).** On
+`@verevoir/llm/anthropic` and `@verevoir/llm/vertex`, on every call shape and
+whether the request is streamed or whole, a count the provider's reply left out
+(missing or `null`) is 0 in its number field and named in
+`unreported?: readonly UsageCountName[]`, where `UsageCountName` is
+`'inputTokens' | 'outputTokens' | 'cacheCreationInputTokens' | 'cacheReadInputTokens'`.
+A count reported as 0 is not listed. The list is in that declared order, and the
+member is absent, not `[]`, when all four counts were reported. A summed usage
+(a `chat` continued after a progress-only reply, `chatWithToolLoop`) lists every
+count any call in the sum left out; each call's `onUsage` lists only its own.
+On every other adapter the member is never set, and its absence means "not
+examined". Pricing is unchanged: the number fields are what the price book reads.
+
 **Prompt caching (`ChatOptions.cache`, Anthropic and Vertex only).** `TokenUsage` reports
 cache reads (`cacheReadInputTokens`) and cache writes
 (`cacheCreationInputTokens`) separately from plain input, and the price book
@@ -650,8 +664,9 @@ await anthropic.chat({ systemPrompt, turns, cache: 'none' }); // write nothing
   provider's five-minute lifetime.
 - `'none'`: no `cache_control` anywhere in the request. For a one-off call
   whose prefix nothing will read again.
-- `'prefix'`: one breakpoint, on the system prompt (which caches the tools and
-  the system prompt together), and never one on the conversation. For a call
+- `'prefix'`: the adapter's own breakpoint is the one on the system prompt (which
+  caches the tools and the system prompt together), and it places none on the
+  conversation; a caller's `Turn.cacheMark` is kept. For a call
   that shares its system prompt with sibling calls, but whose own conversation
   nothing else will read.
 
@@ -671,6 +686,36 @@ is not cached at all, under any value.
 
 It applies to `chat`, `chatWithTools` and every call `chatWithToolLoop` makes.
 Every other adapter accepts the option and ignores it.
+
+**Choosing the breakpoints yourself (`Turn.cacheMark`).** A caller that runs its
+own conversation, one `chatWithTools` call a step, can say which turns end at a
+breakpoint. A turn with `cacheMark: true` is sent with `cache_control` on its
+last block (a string turn becomes one text block):
+
+```ts
+await anthropic.chatWithTools({
+  systemPrompt,
+  tools,
+  turns: [
+    { role: 'user', content: 'first question' },
+    { role: 'assistant', content: 'first answer', cacheMark: true },
+    { role: 'user', content: 'follow-up' },
+  ],
+});
+```
+
+- The lifetime is the one `cache` chooses for the request; a mark has none of its own.
+- When any turn is marked, the adapter adds no conversation mark of its own
+  (a tool loop's, or `chat`'s progress continuation's): the caller's marks stand alone.
+- `cache: 'none'` places no marks, the caller's included. `cache: 'prefix'` stops
+  only the adapter's own marks, so the caller's are kept.
+- A request carries at most four breakpoints, and the system prompt's always
+  counts. A request with more is refused before anything is sent, with a plain
+  error, with the request's own count in place of the 5:
+  `Turn.cacheMark: this request would carry 5 cache breakpoints (system prompt and marked turns); the provider allows at most 4`.
+  A marked turn with an empty block array places nothing and is not counted.
+- It is honoured by `/anthropic` and `/vertex`, and ignored by `/claude-cli` and
+  every other adapter, as `cache` is. A request with no marked turn is built without the member's involvement.
 
 When the provider returns the cache-write split by lifetime,
 `cacheCreationEphemeral5mInputTokens` / `cacheCreationEphemeral1hInputTokens`

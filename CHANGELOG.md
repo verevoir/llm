@@ -11,6 +11,25 @@
 - **`/google` and `/claude-cli`** accept it and ignore it: `/google` keeps its own retry loop, and `/claude-cli` makes no retries.
 - **A call that leaves it out** is retried as before.
 - **Tests.** `maxRetriesRows` in `src/test-support/fetch-driver.ts` counts a fake client's requests and holds the option at one call site each of the shared Anthropic adapter, the OpenAI-compatible factory, `/openai` and `/deepseek`; the tool-loop and tool-call shapes are held in `src/anthropic/chatWithToolLoop.test.ts` and `src/openai-compat.tools.test.ts`; `src/retry-policy.test.ts` holds the validation and the bounds for each figure of N.
+## [0.51.0] — 2026-11-28
+
+**`Turn.cacheMark` lets a caller say which turns end at a cache breakpoint, on `@verevoir/llm/anthropic` and `/vertex`.** A caller who marks nothing sees no change on any call.
+
+- **`Turn.cacheMark?: boolean`.** When `true`, the request carries `cache_control` on the turn's last block, at the lifetime `ChatOptions.cache` chooses; a string turn is sent as one text block. It applies to `chat`, `chatWithTools` and every call `chatWithToolLoop` makes.
+- **The adapter adds no conversation mark of its own to a request with a marked turn**: not on a tool loop's requests, its final call included, nor on `chat`'s progress continuation. A marked turn whose content is an empty array places nothing, and still stops the adapter's mark.
+- **`cache: 'none'` places no marks, the caller's included; `cache: 'prefix'` keeps them**, as it stops only the adapter's own.
+- **A request is limited to four breakpoints, the provider's limit**, the system prompt's counted (an empty prompt included) and a marked empty-array turn not. A request over it is refused before a client is built or anything is sent, with a plain `Error` that is not retried: `Turn.cacheMark: this request would carry 5 cache breakpoints (system prompt and marked turns); the provider allows at most 4`, with the request's own count.
+- **Every other adapter, `/claude-cli` included, ignores the member**, as it ignores `cache`.
+- **Tests.** `src/anthropic/cache-mark.test.ts` holds each behaviour above on `/anthropic`, with an unmarked request unchanged on each call shape; `src/vertex/cache-mark.test.ts` holds the marked `chat`, `chatWithTools`, the continuation and the tool loop, `'none'`, `'prefix'`, the refusal and the unmarked request on `/vertex`. `src/test-support/anthropic-sdk.ts` gains `requestBodies` and `cacheMarksOf`.
+
+## [0.50.0] — 2026-11-28
+
+**`TokenUsage.unreported` names the token counts a provider's reply did not carry**, on `@verevoir/llm/anthropic` and `/vertex`, so a count the provider left out can be told from one it reported as 0. `UsageCountName`, the type of its entries, is exported.
+
+- **The rule.** A count whose usage field is missing or `null` is listed and its number field stays 0; a count reported as 0 is not listed. The list is in `UsageCountName` order with no duplicates, and the member is absent, not `[]`, when all four counts were reported.
+- **Sums.** A `chat` continued after a progress-only reply and `chatWithToolLoop` list every count any of their calls left out; each call's `onUsage` lists only its own.
+- **Which adapters.** `/anthropic` and `/vertex`, on `chat`, `chatWithTools` and `chatWithToolLoop`, streamed or whole. No other adapter sets it; there its absence means "not examined".
+- **Unchanged.** The four number fields, the telemetry span and the price book.
 
 ## [0.49.0] — 2026-11-28
 

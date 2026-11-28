@@ -32,6 +32,7 @@ import {
   type ToolDef,
   type ToolUse,
   type TokenUsage,
+  type UsageCountName,
   type Turn,
   EmptyResponseError,
 } from '../index.js';
@@ -194,6 +195,15 @@ const REPORT_PROGRESS_TOOL: ToolDef = {
 type CacheControl = { type: 'ephemeral' };
 
 /**
+ * The provider's limit on `cache_control` breakpoints in one request, as
+ * stated in Anthropic's prompt-caching documentation. Set too high, a request
+ * over the real limit is sent and the provider refuses it; set too low, valid
+ * requests are refused here before they are sent. Change it only when the
+ * provider's limit changes.
+ */
+const MAX_CACHE_BREAKPOINTS = 4;
+
+/**
  * The breakpoint value for a call's {@link ChatOptions.cache} setting, or
  * `undefined` when the request carries no breakpoint at all.
  *
@@ -205,7 +215,8 @@ type CacheControl = { type: 'ephemeral' };
  * Anything else (a value outside the type, from an untyped caller) is
  * treated as `'default'`. One value serves every breakpoint in a request.
  * Where the breakpoints go is {@link buildRequest}'s business: `'prefix'`
- * differs from `'default'` only in never getting one on the conversation.
+ * differs from `'default'` only in stopping the adapter's own mark on the
+ * conversation; a caller's {@link Turn.cacheMark} is kept under it.
  */
 function cacheControlFor(cache: ChatOptions['cache']): CacheControl | undefined {
   return cache === 'none' ? undefined : { type: 'ephemeral' };
@@ -225,9 +236,11 @@ type WireMessage = { role: string; content: unknown };
  * full price. The system breakpoint already caches tools + system;
  * this caches the conversation that follows.
  *
- * Not used for single-shot `chat` / `chatWithTools`: there the last
- * block is the varying current question, so a breakpoint on it would
- * only write a cache entry that never gets read.
+ * Used by the tool loop and by `chat`'s progress continuation, never by
+ * `chatWithTools`: in a single-shot call the last block is the varying
+ * current question, so a breakpoint on it would only write a cache entry
+ * that never gets read. It is also skipped when the caller marked any turn
+ * with {@link Turn.cacheMark}: the caller has then chosen the breakpoints.
  */
 function withConversationCacheBreakpoint(
   messages: WireMessage[],
@@ -235,22 +248,58 @@ function withConversationCacheBreakpoint(
 ): WireMessage[] {
   if (messages.length === 0) return messages;
   const out = messages.slice();
-  const last = out[out.length - 1];
-  if (typeof last.content === 'string') {
-    out[out.length - 1] = {
-      ...last,
-      content: [{ type: 'text', text: last.content, cache_control: cacheControl }],
+  out[out.length - 1] = withLastBlockMarked(out[out.length - 1], cacheControl);
+  return out;
+}
+
+/**
+ * A copy of `message` whose last content block carries `cacheControl`.
+ * String content becomes one text block (an empty string included); an
+ * array is copied with its last block marked; an empty array has no block
+ * to mark and is returned as it is. The input is never mutated.
+ */
+function withLastBlockMarked(message: WireMessage, cacheControl: CacheControl): WireMessage {
+  if (typeof message.content === 'string') {
+    return {
+      ...message,
+      content: [{ type: 'text', text: message.content, cache_control: cacheControl }],
     };
-  } else if (Array.isArray(last.content) && last.content.length > 0) {
-    const blocks = last.content;
-    out[out.length - 1] = {
-      ...last,
+  }
+  if (Array.isArray(message.content) && message.content.length > 0) {
+    const blocks = message.content;
+    return {
+      ...message,
       content: blocks.map((block, i) =>
         i === blocks.length - 1 ? { ...(block as object), cache_control: cacheControl } : block
       ),
     };
   }
-  return out;
+  return message;
+}
+
+/** Whether the caller marked `turn` with {@link Turn.cacheMark}. */
+const isCallerMarked = (turn: Turn): boolean => turn.cacheMark === true;
+
+/**
+ * Refuse, before anything is sent, a request that would carry more than
+ * {@link MAX_CACHE_BREAKPOINTS} breakpoints. It counts the system prompt's
+ * breakpoint (always present, an empty prompt included) plus one per
+ * caller-marked turn that has a block to mark. It does nothing when no turn
+ * is marked or when `cache` is `'none'` (that request carries no marks).
+ * The adapter adds no mark of its own to a marked request, and turns it
+ * appends later carry none, so later requests never exceed this count.
+ * Transport-supplied system prefix blocks are taken to carry no breakpoint.
+ */
+function throwIfTooManyCacheBreakpoints(turns: readonly Turn[], cache: ChatOptions['cache']): void {
+  if (cache === 'none' || !turns.some(isCallerMarked)) return;
+  const hasBlock = (t: Turn) =>
+    typeof t.content === 'string' || (Array.isArray(t.content) && t.content.length > 0);
+  const count = 1 + turns.filter((t) => isCallerMarked(t) && hasBlock(t)).length;
+  if (count > MAX_CACHE_BREAKPOINTS) {
+    throw new Error(
+      `Turn.cacheMark: this request would carry ${count} cache breakpoints (system prompt and marked turns); the provider allows at most ${MAX_CACHE_BREAKPOINTS}`
+    );
+  }
 }
 
 function buildRequest({
@@ -271,13 +320,15 @@ function buildRequest({
   /** When true, place a cache_control breakpoint on the last message
    * block so a re-sent growing prefix (the tool loop) hits cache.
    * Default false — single-shot calls only benefit from the system /
-   * tools breakpoint below. */
+   * tools breakpoint below. Ignored when any turn has
+   * {@link Turn.cacheMark} true: the caller's marks stand alone. */
   cacheConversation?: boolean;
   /** Whether the request carries cache breakpoints — see
    * {@link ChatOptions.cache} and {@link cacheControlFor}.
-   * `'none'` wins over `cacheConversation`: no breakpoint is placed
-   * anywhere. `'prefix'` wins over it too: the system prompt keeps its
-   * breakpoint and the conversation never gets one. */
+   * `'none'` wins over everything: no breakpoint is placed anywhere,
+   * the caller's {@link Turn.cacheMark} included. `'prefix'` wins over
+   * `cacheConversation`: the system prompt keeps its breakpoint and the
+   * adapter places none on the conversation, but a caller's mark is kept. */
   cache?: ChatOptions['cache'];
   /** System blocks sent ahead of the prompt block, as the transport supplied
    * them — see {@link AnthropicTransport.systemPrefix}. Default none. */
@@ -293,10 +344,15 @@ function buildRequest({
   // Render order is tools → system → messages, so the breakpoint on
   // the (single) system block caches the tools + system prefix
   // together — no separate tool breakpoint needed.
-  const messages: WireMessage[] = turns.map((t) => ({ role: t.role, content: t.content }));
+  const cacheControl = cacheControlFor(cache);
+  const messages: WireMessage[] = turns.map((t) => {
+    const message: WireMessage = { role: t.role, content: t.content };
+    if (cacheControl && isCallerMarked(t)) return withLastBlockMarked(message, cacheControl);
+    return message;
+  });
+  const callerMarked = turns.some(isCallerMarked);
   // Any transport-supplied blocks lead the system array; the cache breakpoint
   // stays on the prompt block, so the prefix and the prompt cache together.
-  const cacheControl = cacheControlFor(cache);
   const promptBlock = cacheControl
     ? { type: 'text' as const, text: systemPrompt, cache_control: cacheControl }
     : { type: 'text' as const, text: systemPrompt };
@@ -305,7 +361,7 @@ function buildRequest({
     max_tokens: maxTokens ?? MAX_TOKENS,
     system: [...systemPrefix, promptBlock],
     messages:
-      cacheConversation && cacheControl && cache !== 'prefix'
+      cacheConversation && cacheControl && cache !== 'prefix' && !callerMarked
         ? withConversationCacheBreakpoint(messages, cacheControl)
         : messages,
   };
@@ -332,6 +388,8 @@ interface CallResult {
      * see {@link TokenUsage.cacheCreationEphemeral5mInputTokens}. */
     cacheCreationEphemeral5mInputTokens?: number;
     cacheCreationEphemeral1hInputTokens?: number;
+    /** The counts the reply did not carry — see {@link TokenUsage.unreported}. */
+    unreported?: readonly UsageCountName[];
   };
   stopReason: string;
   /** The message id (`msg_...`). */
@@ -466,6 +524,21 @@ async function sendRequest(
   });
 }
 
+/** Each {@link UsageCountName} with the provider usage field that carries it,
+ * in declared order — the one place the order of `unreported` lives. The
+ * type check fails if a name is missing here. */
+const USAGE_COUNT_FIELDS = [
+  ['inputTokens', 'input_tokens'],
+  ['outputTokens', 'output_tokens'],
+  ['cacheCreationInputTokens', 'cache_creation_input_tokens'],
+  ['cacheReadInputTokens', 'cache_read_input_tokens'],
+] as const satisfies readonly (readonly [UsageCountName, string])[];
+
+/** Compile-time check that the table names every {@link UsageCountName}. */
+type MissingUsageCountNames = Exclude<UsageCountName, (typeof USAGE_COUNT_FIELDS)[number][0]>;
+const usageCountTableIsComplete: [MissingUsageCountNames] extends [never] ? true : false = true;
+void usageCountTableIsComplete;
+
 /** The result of one reply and the span's outcome for it, read the same way
  * whether the reply was streamed or sent whole. `requestId` is the response's
  * `request-id` header as the SDK gives it: `_request_id` on an awaited
@@ -494,10 +567,12 @@ function readMessage(
     }
   }
 
-  // The SDK's stable Usage type has cache fields as `number | null`;
-  // the beta variants have them as plain numbers. Null-coalesce to 0
-  // either way so the rollup is well-formed.
+  // A count the provider left out (missing or null) is 0 in the number
+  // fields and named in `unreported`; a reported 0 is not named.
   const u = final.usage;
+  const unreported = USAGE_COUNT_FIELDS.filter(([, field]) => u[field] == null).map(
+    ([name]) => name
+  );
   const cacheCreation = (u as unknown as { cache_creation?: CacheCreationBreakdown })
     .cache_creation;
   const result: CallResult = {
@@ -511,6 +586,7 @@ function readMessage(
       cacheReadInputTokens: u.cache_read_input_tokens ?? 0,
       cacheCreationEphemeral5mInputTokens: cacheCreation?.ephemeral_5m_input_tokens,
       cacheCreationEphemeral1hInputTokens: cacheCreation?.ephemeral_1h_input_tokens,
+      ...(unreported.length > 0 ? { unreported } : {}),
     },
     stopReason: final.stop_reason ?? '',
     responseId: final.id,
@@ -562,7 +638,8 @@ function shapeUsage(
  * 5m/1h cache-write split stays `undefined` until a call actually reports
  * it — see {@link TokenUsage.cacheCreationEphemeral5mInputTokens}'s
  * "undefined when absent" contract: a sum defaulting to 0 would claim
- * "reported zero" for calls that never saw the field. */
+ * "reported zero" for calls that never saw the field. `unreported` likewise
+ * starts absent and becomes the union of the calls' lists. */
 type UsageCounts = CallResult['rawUsage'];
 
 function emptyUsageCounts(): UsageCounts {
@@ -589,6 +666,13 @@ function addUsageCounts(total: UsageCounts, call: UsageCounts): void {
   if (call.cacheCreationEphemeral1hInputTokens !== undefined) {
     total.cacheCreationEphemeral1hInputTokens =
       (total.cacheCreationEphemeral1hInputTokens ?? 0) + call.cacheCreationEphemeral1hInputTokens;
+  }
+  if (call.unreported !== undefined) {
+    const seen = total.unreported ?? [];
+    // A new array: `call.unreported` is also the list that call's onUsage got.
+    total.unreported = USAGE_COUNT_FIELDS.map(([name]) => name).filter(
+      (name) => seen.includes(name) || call.unreported!.includes(name)
+    );
   }
 }
 
@@ -619,6 +703,7 @@ export async function chat(
   if (options.turns.length === 0) {
     throw new Error(`${scope}() requires at least one turn`);
   }
+  throwIfTooManyCacheBreakpoints(options.turns, options.cache);
   validateMaxRetries(options.maxRetries);
   throwIfAborted(options.abortSignal);
   const modelClass: ModelClass = options.modelClass ?? 'reasoning';
@@ -648,7 +733,8 @@ export async function chat(
         systemPrompt: options.systemPrompt,
         turns: messages,
         tools: options.onProgress ? [REPORT_PROGRESS_TOOL] : undefined,
-        // A continuation re-sends the growing history; cache its prefix.
+        // A continuation re-sends the growing history; cache its prefix
+        // (unless the caller marked a turn).
         cacheConversation: attempt > 0,
         cache: options.cache,
         systemPrefix,
@@ -745,6 +831,7 @@ export async function chatWithTools(
   if (options.turns.length === 0) {
     throw new Error(`${scope}() requires at least one turn`);
   }
+  throwIfTooManyCacheBreakpoints(options.turns, options.cache);
   if (options.tools.length === 0) {
     throw new Error(`${scope}() requires at least one tool`);
   }
@@ -810,6 +897,7 @@ export async function chatWithToolLoop(
   if (options.turns.length === 0) {
     throw new Error(`${scope}() requires at least one turn`);
   }
+  throwIfTooManyCacheBreakpoints(options.turns, options.cache);
   if (options.tools.length === 0) {
     throw new Error(`${scope}() requires at least one tool`);
   }
@@ -850,9 +938,9 @@ export async function chatWithToolLoop(
         systemPrompt: options.systemPrompt,
         turns: messages,
         tools: augmentedTools,
-        // Each iteration re-sends the growing history; a breakpoint on
-        // the last message lets the next iteration read this prefix
-        // from cache instead of reprocessing it.
+        // Each iteration re-sends the growing history; a breakpoint on the last
+        // message lets the next read this prefix from cache, unless the caller
+        // marked a turn.
         cacheConversation: true,
         cache: options.cache,
         systemPrefix,
@@ -967,6 +1055,7 @@ export async function chatWithToolLoop(
         systemPrompt: options.systemPrompt,
         turns: messages,
         tools: [], // no tools → the model must answer in text
+        // As in the iterations: the adapter's mark, unless a turn is caller-marked.
         cacheConversation: true,
         cache: options.cache,
         systemPrefix,

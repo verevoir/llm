@@ -338,6 +338,28 @@ export function classifyLlmError(err: unknown): LlmFailure {
 export interface Turn {
   role: 'user' | 'assistant';
   content: TurnContent;
+  /**
+   * When `true`, the request carries a `cache_control` breakpoint on this
+   * turn's last block, at the lifetime {@link ChatOptions.cache} chooses
+   * (a mark has no lifetime of its own). A string turn is sent as one text
+   * block. `false` or absent leaves the turn unmarked.
+   *
+   * - When any turn of a request is marked, the adapter adds no conversation
+   *   mark of its own to that request: the caller's marks stand alone.
+   * - `cache: 'none'` places no marks, the caller's included. `'prefix'`
+   *   stops only the adapter's own marks, so a caller's mark is kept.
+   * - A request carries at most four breakpoints (the provider's limit), and
+   *   the system prompt's always counts, an empty prompt included. A request
+   *   with more is refused before anything is sent, with a plain `Error`
+   *   whose message starts `Turn.cacheMark: this request would carry`.
+   * - A marked turn whose content is an empty array has no block to mark: it
+   *   places nothing and is not counted.
+   *
+   * Honoured by `@verevoir/llm/anthropic` and `@verevoir/llm/vertex` on
+   * `chat`, `chatWithTools` and `chatWithToolLoop`. Ignored by every other
+   * adapter, `@verevoir/llm/claude-cli` included, as `cache` is.
+   */
+  cacheMark?: boolean;
 }
 
 /**
@@ -376,6 +398,13 @@ export type CredentialRoute = 'api-key' | 'subscription-oauth' | 'google-cloud' 
  */
 export type CostInvalidKind =
   'negative' | 'non-finite' | 'string' | 'boolean' | 'null' | 'array' | 'object';
+
+/**
+ * The four token counts a {@link TokenUsage} carries. The order declared here
+ * is the order {@link TokenUsage.unreported} lists them in.
+ */
+export type UsageCountName =
+  'inputTokens' | 'outputTokens' | 'cacheCreationInputTokens' | 'cacheReadInputTokens';
 
 /**
  * Per-call token + provenance record. Returned alongside every reply.
@@ -430,6 +459,22 @@ export interface TokenUsage {
    * {@link cacheCreationEphemeral5mInputTokens}.
    */
   cacheCreationEphemeral1hInputTokens?: number;
+  /**
+   * The counts the provider's reply did not carry (missing or `null`). Such a
+   * count's number field above is still 0, so this is how a caller tells a
+   * count the provider did not send apart from one it sent as 0. A count
+   * reported as 0 is not listed.
+   *
+   * In {@link UsageCountName} order, with no duplicates; absent (not `[]`)
+   * when all four counts were reported. A summed usage (a `chat` continued
+   * after a progress-only reply, `chatWithToolLoop`) lists every count any
+   * call in the sum left out, while each call's `onUsage` lists only that
+   * call's own.
+   *
+   * Only `@verevoir/llm/anthropic` and `@verevoir/llm/vertex` set it. On every
+   * other adapter its absence means "not examined", not "all reported".
+   */
+  unreported?: readonly UsageCountName[];
   /**
    * The provider's own id for this call, when `chat()`'s adapter can get
    * one — real, but not always a literal HTTP `request-id` header: the
@@ -578,9 +623,10 @@ export interface ChatOptions {
    *   from it). For a call whose prefix nothing will read again: a cache
    *   write is billed at a premium over plain input, and that premium only
    *   pays back when a later call reads the entry.
-   * - `'prefix'` — one breakpoint, on the system prompt (which caches the
-   *   tools and the system prompt together), and never one on the
-   *   conversation. For a call that shares its system prompt with sibling
+   * - `'prefix'` — the adapter's own breakpoint is the one on the system
+   *   prompt (which caches the tools and the system prompt together), and it
+   *   places none on the conversation; a caller's {@link Turn.cacheMark} is kept.
+   *   For a call that shares its system prompt with sibling
    *   calls but whose own conversation nothing else will read. Within one
    *   tool loop this means every iteration re-sends the conversation
    *   uncached: more plain input tokens per iteration, in exchange for
@@ -594,10 +640,12 @@ export interface ChatOptions {
    * is surface to maintain. Any other value, from an untyped caller, is
    * treated as `'default'`.
    *
-   * Only `@verevoir/llm/anthropic` acts on this, on `chat`, `chatWithTools`
-   * and every call `chatWithToolLoop` makes. Every other adapter accepts and
-   * ignores it: they place no cache breakpoints of their own, so there is
-   * nothing for it to change.
+   * `'none'` also drops the caller's {@link Turn.cacheMark}s.
+   *
+   * Only `@verevoir/llm/anthropic` and `@verevoir/llm/vertex` act on this, on
+   * `chat`, `chatWithTools` and every call `chatWithToolLoop` makes. Every
+   * other adapter accepts and ignores it: they place no cache breakpoints of
+   * their own, so there is nothing for it to change.
    */
   cache?: 'none' | 'default' | 'prefix';
   /**
