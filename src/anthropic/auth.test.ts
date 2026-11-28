@@ -293,21 +293,15 @@ describe('anthropic client — 401 OAuth→API-key fallback (loud, once)', () =>
     ).rejects.toThrow(/rejected earlier this session|no ANTHROPIC_API_KEY/i);
   });
 
-  // combineRoutes()'s only non-trivial branch — reporting 'mixed' when an
-  // aggregate's underlying calls disagreed on route — was, until a review
-  // found it, completely unexercised: every existing fallback test above
-  // asserts a SINGLE streamedCall's outcome, which never produces 'mixed'
-  // on its own (a fallback within one streamedCall still returns exactly
-  // one route: whichever client ultimately answered). 'mixed' can only
-  // arise across MULTIPLE streamedCall invocations inside one aggregate —
-  // chatWithToolLoop's iteration loop, where one iteration answers via
-  // OAuth and a LATER iteration hits the 401 and falls back.
+  // 'mixed' arises only across several modelCall invocations in one aggregate:
+  // one call answers on exactly one route, so the tool loop is where one
+  // iteration answers via OAuth and a later one falls back.
   it('reports "mixed" when a tool-loop iteration answers via OAuth and a later iteration falls back to the metered key', async () => {
     process.env.CLAUDE_CODE_OAUTH_TOKEN = 'oat-good-then-rejected';
     process.env.ANTHROPIC_API_KEY = 'sk-fallback';
 
     // Iteration 1: OAuth succeeds, the model calls a tool — this iteration's
-    // streamedCall returns route: 'subscription-oauth'.
+    // modelCall returns route: 'subscription-oauth'.
     mockStream.mockReturnValueOnce({
       on: () => {},
       finalMessage: async () => ({
@@ -325,7 +319,7 @@ describe('anthropic client — 401 OAuth→API-key fallback (loud, once)', () =>
     // internal fallback.
     mockStream.mockReturnValueOnce(failStream(401));
     // Iteration 2's fallback attempt: the metered key answers — this
-    // iteration's streamedCall returns route: 'api-key'.
+    // iteration's modelCall returns route: 'api-key'.
     mockStream.mockReturnValueOnce(okStream());
 
     const result = await chatWithToolLoop({

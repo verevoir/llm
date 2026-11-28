@@ -3,8 +3,8 @@ import type { AnthropicTransport } from '../anthropic/adapter.js';
 import { resolveBaseUrl } from '../index.js';
 
 // Internal client module for the Vertex route: where its four settings come
-// from, and the one kept client. It is NOT in the package `exports` map, so
-// nothing here, the test-only reset included, is on the public surface.
+// from, the SDK's default timeout, and the one kept client. Not in the package
+// `exports` map, so nothing here, the test-only reset included, is public.
 
 /** The environment variable holding the Google Cloud project id. */
 const PROJECT_ENV = 'ANTHROPIC_VERTEX_PROJECT_ID';
@@ -23,6 +23,10 @@ const ACCESS_TOKEN_ENV = 'ANTHROPIC_VERTEX_ACCESS_TOKEN';
 /** A character outside printable ASCII: a control character (newline, NUL,
  * DEL and the rest) or any non-ASCII one. A token holding one is refused. */
 const NOT_PRINTABLE_ASCII = /[^\x20-\x7e]/;
+
+/** The SDK's default request timeout in milliseconds, the `DEFAULT_TIMEOUT`
+ * the client class inherits from the Anthropic SDK's `BaseAnthropic`. */
+export const SDK_DEFAULT_TIMEOUT_MS: number = AnthropicVertex.DEFAULT_TIMEOUT;
 
 type VertexAuthClient = NonNullable<
   NonNullable<ConstructorParameters<typeof AnthropicVertex>[0]>['authClient']

@@ -62,6 +62,51 @@ know included: Anthropic's `pause_turn`, for instance, and every other
 item on a `completed` response is `'finished'`. On `/claude-cli` a result that names no stop reason has `stopReason` `'end_turn'`, which that adapter gives when none is named, and `stopKind` `'other'`. An `EmptyResponseError` carries
 the same `stopReason` and `stopKind` as the reply that had no text.
 
+### A reply sent whole, not streamed
+
+`stream: false` asks for the reply as one whole response instead of a stream,
+for a proxy or transport that does not carry server-sent events. The default,
+`true`, streams.
+
+- **Where.** `@verevoir/llm/anthropic` and `/vertex` act on it, on `chat`,
+  `chatWithTools` and every call `chatWithToolLoop` makes. `/claude-cli`
+  accepts and ignores it, as it does `maxTokens`; so does every other adapter.
+- **The same reply.** The response is read exactly as a stream's final message
+  is: the same text, tool calls, `stopReason`, `stopKind` and usage, the
+  five-minute / one-hour cache-write split included, and the same span.
+- **The timeout.** Each whole request is given `wholeRequestTimeoutMs`, a
+  whole number of milliseconds from 1 to 2147483647 (the longest a Node timer
+  holds), when the call sets it, and otherwise the SDK's own default request
+  timeout (`DEFAULT_TIMEOUT` of the route's client class, read from the SDK).
+  Any other value is refused, with an error naming the option, before anything
+  is sent; so is a `stream` that is not a boolean. A stream takes no notice of
+  the option: it is not given it, and its value is not read. The SDK refuses
+  an unstreamed request whose `max_tokens` it expects to take longer than ten
+  minutes only when the call gives no timeout; a whole request always has one,
+  so that refusal does not happen (`src/anthropic-sdk-whole-request.test.ts`
+  holds this of the real clients). A reply that may take longer than the
+  default should be streamed or given a longer `wholeRequestTimeoutMs`.
+
+- **Retries.** A whole request is retried by the policy below exactly as a
+  stream is. One that times out is sent again at once, at most
+  `TIMEOUT_RETRIES` times (`src/retry-policy.ts`), so one that is never
+  answered is given up after `1 + TIMEOUT_RETRIES` requests, each run to its
+  timeout.
+- **Abort.** `abortSignal` is handed to the whole request itself: an abort ends
+  it in flight, it is not sent again, and the call rejects with the signal's
+  own `reason`, with no usage recorded, though the provider may bill what it
+  generated before the abort. A stream is not handed the signal (see "An
+  abort" below). On `/anthropic`, streamed or whole, once the signal is
+  aborted a call that fails is not moved from the subscription token to the
+  metered key, whatever the failure's text: it rejects with the error that
+  ended it, the signal's `reason` or the request's own failure.
+- **`providerRequestId`** is the response's `request-id` header, which the SDK
+  gives on a whole response as on a stream; the message id when there is none.
+  The message id is the span's `gen_ai.response.id`.
+- **`onProgress`** needs the stream to report live. With `stream: false` it is
+  called once the reply has arrived, once for each `report_progress` call the
+  reply holds.
+
 ## Why subpaths
 
 The core export (`@verevoir/llm`) carries provider-agnostic types — `TokenUsage`,
@@ -257,7 +302,8 @@ each request of the loop separately):
 3. **A request timeout** is retried at once, with no wait, and at most 2 of a
    call's retries follow a timeout. A request the SDK gave up waiting on has
    already run to the SDK's request timeout, 10 minutes by default, which these
-   adapters do not change.
+   adapters do not change except for a whole request given
+   `wholeRequestTimeoutMs`.
 4. **Nothing else** is retried, and an abort ends a wait and stops retrying.
 
 - **The bounds.** From the rules, every call, whatever mix of failures it meets,
@@ -273,8 +319,10 @@ each request of the loop separately):
   after the first is preceded by one `onRetry` call.
 - **An abort.** Once `abortSignal` is aborted no request is started. Aborted
   before the first request, the call sends nothing. Aborted during a wait, the
-  wait ends at once. Aborted while a request is in flight, that request is not
-  cut short, because the signal is not handed to the SDK: if it succeeds, `chat`
+  wait ends at once. Aborted while a whole request (`stream: false`) is in
+  flight on `/anthropic` or `/vertex`, that request ends at once, as the signal
+  is handed to it. Aborted while any other request is in flight, that request is
+  not cut short, because the signal is not handed to the SDK: if it succeeds, `chat`
   and `chatWithTools` return its reply and `chatWithToolLoop` stops before its
   next request; if it fails in a retried way it is not sent again and `onRetry`
   is not called. A request that is never answered can therefore run for up to
@@ -284,7 +332,8 @@ each request of the loop separately):
 - **`x-should-retry`** is read as both SDKs read it: `true` and `false` decide,
   whatever the status; any other value is ignored.
 - **Anthropic and Vertex AI: a streamed answer that fails part-way.** Every
-  request `/anthropic` and `/vertex` make is streamed. A stream can open with a
+  request `/anthropic` and `/vertex` make is streamed, unless the call gives
+  `stream: false` (see "A reply sent whole, not streamed"). A stream can open with a
   200 and then report an error event, which has no status: it is retried when
   its type is `overloaded_error`, `rate_limit_error`, `api_error` or
   `timeout_error`, the types `classifyLlmError` calls `retryable`, and sent once

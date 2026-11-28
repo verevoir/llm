@@ -12,8 +12,8 @@
  * registers it exactly as before, so nothing here changes for an existing
  * consumer of this subpath.
  *
- * The calls themselves (request building, cache breakpoints, streaming, the
- * tool loop, each request under the library's one retry policy) are
+ * The calls themselves (request building, cache breakpoints, a request sent
+ * streamed or whole, the tool loop, each request under the library's one retry policy) are
  * implemented in `./adapter.js`, which is internal.
  * This file is the direct-API route over it: it supplies the client, the
  * credential rules and the subscription-token system identity from
@@ -22,7 +22,13 @@
 
 import * as adapter from './adapter.js';
 import { GEN_AI_PROVIDER_ANTHROPIC } from '../otel.js';
-import { isAuthError, noteOAuthRejected, oauthSystemIdentity, resolveClient } from './client.js';
+import {
+  SDK_DEFAULT_TIMEOUT_MS,
+  isAuthError,
+  noteOAuthRejected,
+  oauthSystemIdentity,
+  resolveClient,
+} from './client.js';
 import { PROVIDER, CATALOG, CONNECTION } from './catalog.js';
 import {
   type ChatOptions,
@@ -100,6 +106,7 @@ registerProviderConnection(CONNECTION);
 const transport: adapter.AnthropicTransport = {
   provider: PROVIDER,
   spanProvider: GEN_AI_PROVIDER_ANTHROPIC,
+  sdkDefaultTimeoutMs: SDK_DEFAULT_TIMEOUT_MS,
   resolveClient(perCallApiKey) {
     const { client, oauth } = resolveClient(perCallApiKey);
     return { client, route: oauth ? 'subscription-oauth' : 'api-key' };
@@ -125,9 +132,10 @@ const transport: adapter.AnthropicTransport = {
 // ────────────────────────────────────────────────────────────────────
 
 /**
- * Single-shot LLM call. Streams the response, supports retry with
- * narration, BYOK, and live progress reporting via the auto-injected
- * `report_progress` tool when `onProgress` is set.
+ * Single-shot LLM call. Streams the response, or with `stream: false` asks
+ * for it whole; supports retry with narration, BYOK, and progress reporting
+ * via the auto-injected `report_progress` tool when `onProgress` is set: live
+ * on a stream, once the reply has arrived on a whole response.
  */
 export function chat(options: ChatOptions): Promise<ChatReply> {
   return adapter.chat(transport, options);

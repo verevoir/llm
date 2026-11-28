@@ -12,7 +12,7 @@
  * suite hands `pathRows` the failures only its path meets; the Anthropic suite
  * hands it the stream failures, whose classification is per path because
  * every Anthropic call shape consumes its stream through one function,
- * `callStreamed` in `src/anthropic/adapter.ts`. `siteRows` holds the rows that
+ * `sendRequest` in `src/anthropic/adapter.ts`. `siteRows` holds the rows that
  * catch what one client-building site or call shape can get wrong on its own:
  * the SDK's retries left on (the 503 row), the policy left out (the 429 row),
  * its own request timeout (the timeout row), and the caller's signal left out
@@ -54,7 +54,7 @@ function failToConnect(): void {
 
 /** `fetch` never answers. It rejects only when the SDK aborts the request,
  * which the SDK does when its own request timeout runs out. */
-function neverAnswer(): void {
+export function neverAnswer(): void {
   fetchMock.mockImplementation(
     (_url, init) =>
       new Promise<Response>((_resolve, reject) => {

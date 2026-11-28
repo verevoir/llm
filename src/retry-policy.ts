@@ -78,8 +78,9 @@ export const RETRY_BACKOFFS_MS: readonly number[] = [
 /**
  * How many of a call's retries may follow a request that timed out (the SDK's
  * `APIConnectionTimeoutError`): the count of each SDK's own rule. Such a retry
- * is made with no wait: a timeout has already spent the SDK's request timeout
- * (10 minutes by default in both SDKs) without an answer, so a wait adds nothing, and each
+ * is made with no wait: a timeout has already spent the request's timeout (the
+ * SDK's, 10 minutes by default in both SDKs, or the `wholeRequestTimeoutMs` of
+ * a whole Anthropic request) without an answer, so a wait adds nothing, and each
  * retry may spend as long again. The bound this gives every call is stated on
  * {@link callWithRetries}.
  */
@@ -246,9 +247,10 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
  * `signal` is the caller's `AbortSignal`. Once it is aborted no request is
  * started: an attempt is not made, a wait in progress ends at once, and a
  * request that fails in a retried way is not retried and `onRetry` is not
- * told. Each of these throws what {@link throwIfAborted} throws. The signal
- * is not handed to `call`: a request already sent runs to its own end, and
- * its result is returned if it succeeds.
+ * told. Each of these throws what {@link throwIfAborted} throws. The policy
+ * does not hand the signal to `call`: a request already sent runs to its own
+ * end, unless `call` was given the signal itself (the Anthropic adapter's whole
+ * request is), and its result is returned if it succeeds.
  */
 export async function callWithRetries<T>(
   call: () => Promise<T>,

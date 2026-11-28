@@ -181,6 +181,11 @@
  * substrate has no lever here and should know that, not discover it by
  * the field quietly doing nothing.
  *
+ * `options.stream` IS ACCEPTED, NEVER USED, as `maxTokens` is. There is no
+ * Messages API request here to send whole or as a stream: the reply is read
+ * from the CLI's terminal `result` event whatever the option says, and
+ * nothing here throws for supplying it.
+ *
  * ISOLATION FROM PROJECT/LOCAL CONFIGURATION, on top of `--safe-mode`'s
  * own documented disabling of CLAUDE.md/skills/plugins/hooks/MCP
  * servers/custom commands. Two more, deliberate: `--strict-mcp-config`
