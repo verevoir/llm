@@ -7,6 +7,7 @@ import Anthropic, {
   anthropicCreate as mockCreate,
   anthropicCtor as mockCtor,
   anthropicStream as mockStream,
+  failingStream,
   messageOf,
   streamOf,
   unansweredCreate,
@@ -44,7 +45,16 @@ const outcomeOf = (call: Promise<unknown>) =>
 beforeEach(() => {
   mockCreate.mockReset();
   mockStream.mockReset();
+  mockCtor.mockReset();
   spanExporter.reset();
+});
+
+/** A stream that hands `block` to its `contentBlock` listener, then ends with `message`. */
+const streamEmitting = (block: Record<string, unknown>, message: Record<string, unknown>) => ({
+  on: (event: string, listener: (b: unknown) => void) => {
+    if (event === 'contentBlock') listener(block);
+  },
+  finalMessage: async () => message,
 });
 
 afterEach(() => {
@@ -149,16 +159,18 @@ describe('a request sent whole (ChatOptions.stream)', () => {
     Number.POSITIVE_INFINITY,
     '60000' as unknown as number,
   ])(
-    'refuses a wholeRequestTimeoutMs of %s before sending a request',
+    'refuses a wholeRequestTimeoutMs of %s before a client is built or a request sent',
     async (wholeRequestTimeoutMs) => {
       const outcome = await outcomeOf(chat({ ...BASE, stream: false, wholeRequestTimeoutMs }));
 
       expect({
         outcome,
+        clients: mockCtor.mock.calls.length,
         create: mockCreate.mock.calls.length,
         stream: mockStream.mock.calls.length,
       }).toEqual({
         outcome: `ChatOptions.wholeRequestTimeoutMs must be a whole number of milliseconds from 1 to ${MAX_WHOLE_REQUEST_TIMEOUT_MS}; got ${String(wholeRequestTimeoutMs)}`,
+        clients: 0,
         create: 0,
         stream: 0,
       });
@@ -166,16 +178,18 @@ describe('a request sent whole (ChatOptions.stream)', () => {
   );
 
   it.each(['false', 0, null] as unknown as boolean[])(
-    'refuses a stream of %s before sending a request',
+    'refuses a stream of %s before a client is built or a request sent',
     async (stream) => {
       const outcome = await outcomeOf(chat({ ...BASE, stream }));
 
       expect({
         outcome,
+        clients: mockCtor.mock.calls.length,
         create: mockCreate.mock.calls.length,
         stream: mockStream.mock.calls.length,
       }).toEqual({
         outcome: `ChatOptions.stream must be a boolean; got ${String(stream)}`,
+        clients: 0,
         create: 0,
         stream: 0,
       });
@@ -214,13 +228,20 @@ describe('a request sent whole (ChatOptions.stream)', () => {
     });
   });
 
-  it("ends a whole request in flight on abort, with the caller's reason and no retry", async () => {
+  it("ends a whole request in flight on abort, with the caller's reason, no retry and no usage recorded", async () => {
     mockCreate.mockImplementation(unansweredCreate);
     const controller = new AbortController();
     const reason = new Error('caller stopped');
     const onRetry = vi.fn(async () => {});
+    const onUsage = vi.fn(async () => {});
 
-    const pending = chat({ ...BASE, stream: false, abortSignal: controller.signal, onRetry });
+    const pending = chat({
+      ...BASE,
+      stream: false,
+      abortSignal: controller.signal,
+      onRetry,
+      onUsage,
+    });
     await vi.waitFor(() => expect(mockCreate).toHaveBeenCalled());
     controller.abort(reason);
     const error = await pending.catch((err: unknown) => err);
@@ -229,7 +250,8 @@ describe('a request sent whole (ChatOptions.stream)', () => {
       error,
       create: mockCreate.mock.calls.length,
       retries: onRetry.mock.calls.length,
-    }).toEqual({ error: reason, create: 1, retries: 0 });
+      usage: onUsage.mock.calls.length,
+    }).toEqual({ error: reason, create: 1, retries: 0, usage: 0 });
   });
 
   it.each([
@@ -357,6 +379,45 @@ describe('a request sent whole (ChatOptions.stream)', () => {
   });
 });
 
+describe('onProgress on a stream (no stream option)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("logs what onProgress throws as 'reportProgress: onProgress callback threw', and answers", async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const thrown = new Error('progress sink down');
+    const block = { type: 'tool_use', id: 'p1', name: 'report_progress', input: { percent: 5 } };
+    mockStream.mockReturnValue(streamEmitting(block, textReply('done')));
+
+    const reply = await chat({
+      ...BASE,
+      onProgress: async () => {
+        throw thrown;
+      },
+    });
+    await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+
+    expect({ content: reply.content, warnings: warn.mock.calls }).toEqual({
+      content: 'done',
+      warnings: [['reportProgress: onProgress callback threw', thrown]],
+    });
+  });
+
+  it("reports a report_progress call with no input as percent 50 and message '…'", async () => {
+    const block = { type: 'tool_use', id: 'p1', name: 'report_progress' };
+    mockStream.mockReturnValue(streamEmitting(block, textReply('done')));
+    const onProgress = vi.fn(async () => {});
+
+    const reply = await chat({ ...BASE, onProgress });
+
+    expect({ content: reply.content, progress: onProgress.mock.calls }).toEqual({
+      content: 'done',
+      progress: [[{ percent: 50, message: '…' }]],
+    });
+  });
+});
+
 describe('a whole request on the subscription token (ChatOptions.stream)', () => {
   const KEYS = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'];
   const saved: Record<string, string | undefined> = {};
@@ -420,10 +481,54 @@ describe('a whole request on the subscription token (ChatOptions.stream)', () =>
       error,
       create: mockCreate.mock.calls.length,
       clients: mockCtor.mock.calls.length,
+      fallbackWarnings: vi.mocked(process.stderr.write).mock.calls.length,
     }).toEqual({
       error: reason,
       create: 1,
       clients: 1,
+      fallbackWarnings: 0,
     });
+  });
+
+  it('streamed, rejects with an abort reason whose text names a 401, given in the wait after a 503, and does not move to the metered key', async () => {
+    const overloaded = Object.assign(new Error('overloaded'), { status: 503 });
+    mockStream.mockReturnValue(failingStream(overloaded));
+    const controller = new AbortController();
+    const reason = new Error('401 unauthorized');
+
+    const pending = chat({ ...OAUTH, abortSignal: controller.signal });
+    await vi.waitFor(() => expect(mockStream).toHaveBeenCalled());
+    controller.abort(reason);
+    const error = await pending.catch((err: unknown) => err);
+
+    expect({
+      error,
+      streams: mockStream.mock.calls.length,
+      clients: mockCtor.mock.calls.length,
+      fallbackWarnings: vi.mocked(process.stderr.write).mock.calls.length,
+    }).toEqual({ error: reason, streams: 1, clients: 1, fallbackWarnings: 0 });
+  });
+
+  it('streamed, rejects with the 401 a stream fails with after the abort, and does not move to the metered key', async () => {
+    let fail: (err: unknown) => void = () => {};
+    mockStream.mockReturnValue({
+      on: () => {},
+      finalMessage: () => new Promise((_resolve, reject) => (fail = reject)),
+    });
+    const controller = new AbortController();
+    const unauthorized = Object.assign(new Error('unauthorized'), { status: 401 });
+
+    const pending = chat({ ...OAUTH, abortSignal: controller.signal });
+    await vi.waitFor(() => expect(mockStream).toHaveBeenCalled());
+    controller.abort(new Error('the caller gave up'));
+    fail(unauthorized);
+    const error = await pending.catch((err: unknown) => err);
+
+    expect({
+      error,
+      streams: mockStream.mock.calls.length,
+      clients: mockCtor.mock.calls.length,
+      fallbackWarnings: vi.mocked(process.stderr.write).mock.calls.length,
+    }).toEqual({ error: unauthorized, streams: 1, clients: 1, fallbackWarnings: 0 });
   });
 });

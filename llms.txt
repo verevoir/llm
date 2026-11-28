@@ -214,16 +214,17 @@ else the message id). Each such request is given
 the option, before anything is sent, as is a `stream` that is not a boolean),
 else the SDK's own default request timeout, `DEFAULT_TIMEOUT` of the route's
 client class. A stream is not given that option, and its value is not read.
-The SDK's `messages.create` reads the call's own `timeout` first
-(`let timeout = options?.timeout ?? ...`), and refuses an unstreamed request
-whose `max_tokens` it expects to take longer than ten minutes only when it has
-none (`if (!body.stream && timeout == null) {`); a whole request always has
-one, so that refusal does not happen: a reply that may outlast the default
-should be streamed or given a longer timeout. An abort's reason never moves a
-call from a subscription token to the metered key. A whole request is retried as a stream is (a timed-out one sent
-again at once, at most `TIMEOUT_RETRIES` times), and is handed `abortSignal`,
-so an abort ends it in flight with the signal's `reason`. `onProgress` is
-called once the reply has arrived, for each `report_progress` call it holds.
+The SDK refuses an unstreamed request whose `max_tokens` it expects to take
+longer than ten minutes only when the call gives no timeout; a whole request
+always has one, so that refusal does not happen: a reply that may outlast the
+default should be streamed or given a longer timeout. A whole request is
+retried as a stream is (a timed-out one sent again at once, at most
+`TIMEOUT_RETRIES` times), and is handed `abortSignal`, so an abort ends it in
+flight with the signal's `reason` and no usage recorded. On `/anthropic`,
+streamed or whole, once the signal is aborted a failed call is not moved from
+the subscription token to the metered key; it rejects with the error that
+ended it. `onProgress` is called once the reply has arrived, for each
+`report_progress` call it holds.
 `/claude-cli` and every other adapter accept and ignore both options.
 
 ## Tool calling

@@ -559,11 +559,10 @@ export interface ChatOptions {
    *
    * For a whole request only: a stream is not given it, and its value is not
    * read. A reply that may take longer than the default should be streamed or
-   * given a longer timeout here. The SDK's `messages.create` reads the call's
-   * own `timeout` first, and refuses an unstreamed request whose `max_tokens`
-   * it expects to take longer than ten minutes only when the call gives none;
-   * a whole request is always given one, so that refusal does not happen,
-   * which is the caller's choice when it asks for a whole reply.
+   * given a longer timeout here: as a whole request is always given a
+   * timeout, the SDK does not make its refusal of an unstreamed request whose
+   * `max_tokens` it expects to take longer than ten minutes, which it makes
+   * only of a call given none.
    *
    * Acted on by `@verevoir/llm/anthropic` and `/vertex`; every other adapter
    * accepts and ignores it.
@@ -678,7 +677,12 @@ export interface ChatOptions {
    * ends a wait at once, and no retry is sent. On `/anthropic` and
    * `/vertex` a whole request (`stream: false`) is also handed the signal:
    * an abort ends that request in flight, and the call rejects with the
-   * signal's `reason`. A stream is not handed it, and runs to its own end.
+   * signal's `reason`; such a request records no usage, though the provider
+   * may bill what it generated before the abort. A stream is not handed it,
+   * and runs to its own end. On `/anthropic`, once the signal is aborted a
+   * call that fails is not moved from the subscription token to the metered
+   * key, whatever the failure's text: it rejects with the error that ended it,
+   * the signal's `reason` or the request's own failure.
    *
    * The canonical use case: an `onUsage` hook that aborts the
    * controller when an aggregate budget is exceeded. The hook's own

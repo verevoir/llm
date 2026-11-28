@@ -80,20 +80,12 @@ for a proxy or transport that does not carry server-sent events. The default,
   timeout (`DEFAULT_TIMEOUT` of the route's client class, read from the SDK).
   Any other value is refused, with an error naming the option, before anything
   is sent; so is a `stream` that is not a boolean. A stream takes no notice of
-  the option: it is not given it, and its value is not read. The SDK's
-  `messages.create` reads the call's own `timeout` first, and refuses an
-  unstreamed request whose `max_tokens` it expects to take longer than ten
-  minutes only when it has none:
-
-  ```ts
-  let timeout = options?.timeout ?? ((this._client as any)._options.timeout as number | null);
-  if (!body.stream && timeout == null) {
-  ```
-
-  A whole request always has one, so that refusal does not happen
-  (`src/anthropic-sdk-whole-request.test.ts` holds this of the real clients). A
-  reply that may take longer than the default should be streamed or given a
-  longer `wholeRequestTimeoutMs`.
+  the option: it is not given it, and its value is not read. The SDK refuses
+  an unstreamed request whose `max_tokens` it expects to take longer than ten
+  minutes only when the call gives no timeout; a whole request always has one,
+  so that refusal does not happen (`src/anthropic-sdk-whole-request.test.ts`
+  holds this of the real clients). A reply that may take longer than the
+  default should be streamed or given a longer `wholeRequestTimeoutMs`.
 
 - **Retries.** A whole request is retried by the policy below exactly as a
   stream is. One that times out is sent again at once, at most
@@ -102,11 +94,15 @@ for a proxy or transport that does not carry server-sent events. The default,
   timeout.
 - **Abort.** `abortSignal` is handed to the whole request itself: an abort ends
   it in flight, it is not sent again, and the call rejects with the signal's
-  own `reason`. A stream is not handed the signal (see "An abort" below). An
-  abort's reason never moves a call from a subscription token to the metered
-  key, whatever its text.
+  own `reason`, with no usage recorded, though the provider may bill what it
+  generated before the abort. A stream is not handed the signal (see "An
+  abort" below). On `/anthropic`, streamed or whole, once the signal is
+  aborted a call that fails is not moved from the subscription token to the
+  metered key, whatever the failure's text: it rejects with the error that
+  ended it, the signal's `reason` or the request's own failure.
 - **`providerRequestId`** is the response's `request-id` header, which the SDK
   gives on a whole response as on a stream; the message id when there is none.
+  The message id is the span's `gen_ai.response.id`.
 - **`onProgress`** needs the stream to report live. With `stream: false` it is
   called once the reply has arrived, once for each `report_progress` call the
   reply holds.

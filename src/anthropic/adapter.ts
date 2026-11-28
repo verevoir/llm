@@ -117,8 +117,9 @@ const RETRY_LABEL = 'Anthropic';
  * transport that has a second credential to move to
  * ({@link AnthropicTransport.switchCredentialAfter} — the direct route's
  * OAuth→API-key fallback, in `./index.ts`) is asked once whether to switch; if
- * it does, the call is made once more. An abort's reason is thrown as it is,
- * whatever its text, so it never switches the credential.
+ * it does, the call is made once more. Once the signal is aborted the
+ * transport is not asked: the call rejects with the error that ended it, the
+ * signal's reason or what the request failed with, whatever its text.
  * `makeRequest(systemPrefix)`
  * rebuilds the payload for the client actually used, with the system blocks the
  * transport asks for on that client ({@link AnthropicTransport.systemPrefix}),
@@ -393,7 +394,7 @@ function reportProgress(
     try {
       await onProgress(info);
     } catch (err) {
-      console.warn('sendRequest: onProgress callback threw', err);
+      console.warn('reportProgress: onProgress callback threw', err);
     }
   })();
 }
@@ -409,8 +410,8 @@ function reportProgress(
  * nor the signal.
  *
  * A whole request is always given a timeout because of how the SDK's
- * `messages.create` (`resources/messages/messages.ts`, `@anthropic-ai/sdk`
- * 1.8.0) chooses one. It reads the call's own `timeout` option first, and
+ * `messages.create` (`resources/messages/messages.ts`, in the `@anthropic-ai/sdk`
+ * 1.8.0 that `package-lock.json` installs) chooses one. It reads the call's own `timeout` option first, and
  * computes one, refusing a request whose `max_tokens` it expects to take
  * longer than ten minutes, only when it has none:
  *
@@ -419,7 +420,7 @@ function reportProgress(
  *     const maxNonstreamingTokens = MODEL_NONSTREAMING_TOKENS[body.model] ?? undefined;
  *
  * So the SDK's refusal of a long unstreamed request does not happen, on both
- * routes: `AnthropicVertex` (`@anthropic-ai/vertex-sdk` 1.1.3, `client.ts`)
+ * routes: `AnthropicVertex` (`client.ts` of the locked `@anthropic-ai/vertex-sdk` 1.1.3)
  * builds its `messages` from the same class:
  *
  *   const resource = new Resources.Messages(client);
