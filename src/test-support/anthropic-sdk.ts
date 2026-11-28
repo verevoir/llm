@@ -7,7 +7,10 @@
  * answers `messages.stream` with `anthropicStream` and `messages.create` with
  * `anthropicCreate`, each a `vi.fn` each test scripts. Its `DEFAULT_TIMEOUT`
  * and the error classes it exports are the real SDK's. Vitest gives each test file its own copy of this module,
- * so one file's script never reaches another's.
+ * so one file's script never reaches another's. `requestBodies` reads the
+ * request bodies a `vi.fn` was called with, and `cacheMarksOf` lists where a
+ * body carries `cache_control`; both read any Messages API body, so the
+ * `/vertex` tests use them too.
  *
  * The build leaves this directory out (`tsconfig.build.json`), so nothing here
  * is published.
@@ -105,6 +108,39 @@ export function messageOf(
   meta: Record<string, unknown> = {}
 ): Record<string, unknown> {
   return { ...meta, content: blocks, stop_reason: stopReason, usage };
+}
+
+/** A Messages API request body, as far as the cache tests read it. */
+export interface RequestBody {
+  system: object[];
+  messages: { role: string; content: unknown }[];
+  [key: string]: unknown;
+}
+
+/** The first argument of each call to `fn`, in order: the request bodies a
+ * fake `messages.stream` or `messages.create` was given. */
+export function requestBodies(fn: { mock: { calls: unknown[][] } }): RequestBody[] {
+  return fn.mock.calls.map((call) => call[0] as RequestBody);
+}
+
+/**
+ * The paths of the blocks in a request `body` that carry `cache_control`, in
+ * order: `system.<i>` for a system block and `messages.<i>.<j>` for block `j`
+ * of message `i`. A message whose content is a string has no block to carry
+ * one. For example `['system.0', 'messages.1.0']`.
+ */
+export function cacheMarksOf(body: RequestBody): string[] {
+  const marked: string[] = [];
+  body.system.forEach((block, i) => {
+    if ('cache_control' in block) marked.push(`system.${i}`);
+  });
+  body.messages.forEach((message, i) => {
+    if (!Array.isArray(message.content)) return;
+    (message.content as object[]).forEach((block, j) => {
+      if ('cache_control' in block) marked.push(`messages.${i}.${j}`);
+    });
+  });
+  return marked;
 }
 
 /** A stream whose final message is {@link messageOf} the same arguments. */
