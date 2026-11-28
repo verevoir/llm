@@ -54,9 +54,10 @@ const transport: adapter.AnthropicTransport = {
 };
 
 /**
- * Single-shot LLM call. Streams the response, supports retry with narration
- * and live progress reporting via the auto-injected `report_progress` tool
- * when `onProgress` is set.
+ * Single-shot LLM call. Streams the response, or with `stream: false` asks
+ * for it whole; supports retry with narration and progress reporting via the
+ * auto-injected `report_progress` tool when `onProgress` is set: live on a
+ * stream, once the reply has arrived on a whole response.
  */
 export function chat(options: ChatOptions): Promise<ChatReply> {
   return adapter.chat(transport, options);

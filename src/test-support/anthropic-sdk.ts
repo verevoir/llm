@@ -6,7 +6,7 @@
  * The fake client records its constructor options in `anthropicCtor` and
  * answers `messages.stream` with `anthropicStream` and `messages.create` with
  * `anthropicCreate`, each a `vi.fn` each test scripts. Its `DEFAULT_TIMEOUT`
- * is the real SDK's. Vitest gives each test file its own copy of this module,
+ * and the error classes it exports are the real SDK's. Vitest gives each test file its own copy of this module,
  * so one file's script never reaches another's.
  *
  * The build leaves this directory out (`tsconfig.build.json`), so nothing here
@@ -15,10 +15,14 @@
 
 import { vi } from 'vitest';
 
+const realSdk = await vi.importActual<typeof import('@anthropic-ai/sdk')>('@anthropic-ai/sdk');
+
 /** The real SDK's `DEFAULT_TIMEOUT`, read past the module mock. */
-export const REAL_SDK_DEFAULT_TIMEOUT: number = (
-  await vi.importActual<typeof import('@anthropic-ai/sdk')>('@anthropic-ai/sdk')
-).default.DEFAULT_TIMEOUT;
+export const REAL_SDK_DEFAULT_TIMEOUT: number = realSdk.default.DEFAULT_TIMEOUT;
+
+/** The real SDK's errors for a request that timed out and one the caller's
+ * signal aborted. */
+export const { APIConnectionTimeoutError, APIUserAbortError } = realSdk;
 
 export const anthropicStream = vi.fn();
 export const anthropicCreate = vi.fn();
@@ -50,9 +54,38 @@ export const ANTHROPIC_ZERO_USAGE = {
   cache_read_input_tokens: 0,
 };
 
-/** A stream whose final message is `message`, exactly as given. */
-export function streamOf(message: Record<string, unknown>) {
-  return { on: () => {}, finalMessage: async () => message };
+/** A stream whose final message is `message`, exactly as given, and whose
+ * `request_id` (the SDK's getter for the `request-id` header) is `requestId`. */
+export function streamOf(message: Record<string, unknown>, requestId?: string) {
+  return { on: () => {}, finalMessage: async () => message, request_id: requestId };
+}
+
+/** `message` with the non-enumerable `_request_id` the SDK puts on an awaited
+ * `messages.create` result (`addResponseIDs` in its `internal/parse.ts`). */
+export function withRequestId(
+  message: Record<string, unknown>,
+  requestId: string
+): Record<string, unknown> {
+  return Object.defineProperty({ ...message }, '_request_id', {
+    value: requestId,
+    enumerable: false,
+  });
+}
+
+/**
+ * A `messages.create` that never answers. Like the SDK's, it rejects with
+ * `APIUserAbortError` once the `signal` it was given aborts; given none, it
+ * never settles.
+ */
+export function unansweredCreate(
+  _body: unknown,
+  options?: { signal?: AbortSignal }
+): Promise<never> {
+  return new Promise((_, reject) => {
+    options?.signal?.addEventListener('abort', () => reject(new APIUserAbortError()), {
+      once: true,
+    });
+  });
 }
 
 /** A stream whose final message rejects with `error`. */

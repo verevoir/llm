@@ -1,7 +1,7 @@
 /**
  * The Anthropic Messages implementation, shared by every route that speaks it:
- * request building, cache breakpoints, streaming, usage accounting and the tool
- * loop, with every request made under the library's one retry policy
+ * request building, cache breakpoints, sending a request streamed or whole,
+ * usage accounting and the tool loop, with every request made under the library's one retry policy
  * (`../retry-policy.ts`). INTERNAL — not in the package `exports` map. A public subpath
  * supplies an {@link AnthropicTransport} (which client serves a call, and what
  * the call is reported as) and exports the three calls bound to it:
@@ -71,8 +71,8 @@ export interface AnthropicTransport {
    * from `../otel.js`. */
   spanProvider: string;
   /** The SDK's default request timeout in milliseconds: `DEFAULT_TIMEOUT` of
-   * the class the route's client is built from. A whole request's timeout is
-   * never less (see {@link wholeRequestTimeoutMs}). */
+   * the class the route's client is built from. A whole request is given it
+   * when the call gives no `wholeRequestTimeoutMs`. */
   sdkDefaultTimeoutMs: number;
   /** The client for a call. Throws a plain error when the route is not
    * configured — before any request is built or sent. */
@@ -103,10 +103,13 @@ const RETRY_LABEL = 'Anthropic';
  * policy (`../retry-policy.ts`): the clients are built with the SDK's own
  * retries off, and nothing here retries or waits besides. `options.abortSignal`
  * is handed to the policy so that an abort ends a wait and no further request
- * is made. A request is one whole stream, or one whole response when
- * `options.stream` is `false`, and its result is read only from a request that
- * completed ({@link sendRequest}), so a request that fails part-way contributes
- * nothing to the answer of the retry.
+ * is made, and to a whole request so that an abort ends it in flight. A request
+ * is one whole stream, or one whole response when `options.stream` is `false`,
+ * and its result is read only from a request that completed
+ * ({@link sendRequest}), so a request that fails part-way contributes nothing
+ * to the answer of the retry. A `wholeRequestTimeoutMs` that a whole request
+ * would be given and that is not a positive whole number is refused here,
+ * before a client is resolved or a request sent.
  *
  * When the call fails for good, a transport that has a second credential to
  * move to ({@link AnthropicTransport.switchCredentialAfter} — the direct
@@ -122,6 +125,7 @@ async function modelCall(
   options: ChatOptions,
   makeRequest: (systemPrefix: readonly SystemTextBlock[]) => Record<string, unknown>
 ): Promise<CallResult & { route: CredentialRoute }> {
+  if (options.stream === false) checkWholeRequestTimeout(options.wholeRequestTimeoutMs);
   const perCallApiKey = options.apiKey ?? null;
   const prefixFor = (resolved: ResolvedClient) => transport.systemPrefix?.(resolved) ?? [];
   const attempt = async (resolved: ResolvedClient) => {
@@ -321,12 +325,11 @@ interface CallResult {
     cacheCreationEphemeral1hInputTokens?: number;
   };
   stopReason: string;
-  /** The message id (`msg_...`). The closest thing to a provider request id
-   * this adapter can get: the streaming surface (`messages.stream`) doesn't
-   * expose the raw HTTP response the way `.create().withResponse()` does,
-   * so there's no `request-id` header reachable here. Real, just not a
-   * header — see {@link TokenUsage.providerRequestId}. */
+  /** The message id (`msg_...`). */
   responseId?: string;
+  /** The response's `request-id` header, or the message id when the SDK gives
+   * no header — see {@link TokenUsage.providerRequestId}. */
+  providerRequestId?: string;
 }
 
 /** The extended-cache-TTL breakdown Anthropic's beta usage shape carries as
@@ -337,33 +340,15 @@ interface CacheCreationBreakdown {
   ephemeral_1h_input_tokens?: number;
 }
 
-/**
- * The timeout given with a whole request (`ChatOptions.stream: false`): the
- * SDK's expected time for the `max_tokens` sent, never less than
- * `sdkDefaultTimeoutMs`. The SDK exports no function that returns the expected
- * time (its `calculateNonstreamingTimeout` returns the default or throws), so
- * it is computed as that function in the SDK's `src/client.ts` computes it:
- *
- *     const maxTime = 60 * 60 * 1000; // 60 minutes
- *     const defaultTime = 60 * 10 * 1000; // 10 minutes
- *
- *     const expectedTime = (maxTime * maxTokens) / 128000;
- *     if (expectedTime > defaultTime || (maxNonstreamingTokens != null && maxTokens > maxNonstreamingTokens)) {
- *       throw new Errors.AnthropicError(
- *         'Streaming is required for operations that may take longer than 10 minutes. ...
- *
- * `messages.create` in the SDK's `src/resources/messages/messages.ts` makes
- * that computation, and so that refusal, only when the call gives no timeout:
- *
- *     let timeout = options?.timeout ?? ((this._client as any)._options.timeout as number | null);
- *     if (!body.stream && timeout == null) {
- *       const maxNonstreamingTokens = MODEL_NONSTREAMING_TOKENS[body.model] ?? undefined;
- *       timeout = this._client.calculateNonstreamingTimeout(body.max_tokens, maxNonstreamingTokens);
- */
-export function wholeRequestTimeoutMs(maxTokens: number, sdkDefaultTimeoutMs: number): number {
-  const maxTime = 60 * 60 * 1000;
-  const expectedTime = (maxTime * maxTokens) / 128000;
-  return Math.max(expectedTime, sdkDefaultTimeoutMs);
+/** Throw a plain error, naming the option, unless `timeoutMs` is absent or a
+ * positive whole number of milliseconds. */
+function checkWholeRequestTimeout(timeoutMs: number | undefined): void {
+  if (timeoutMs === undefined) return;
+  if (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(
+      `ChatOptions.wholeRequestTimeoutMs must be a positive whole number of milliseconds; got ${String(timeoutMs)}`
+    );
+  }
 }
 
 /** Hand `block` to `onProgress` when it is a `report_progress` call, without
@@ -390,8 +375,9 @@ function reportProgress(
 /**
  * Send one request inside the model span, and read its reply with
  * {@link readMessage}. Streamed by default; with `options.stream === false`
- * sent by `messages.create` as one whole response, with the timeout of
- * {@link wholeRequestTimeoutMs}. On a stream `onProgress` is told of each
+ * sent by `messages.create` as one whole response, given
+ * `options.wholeRequestTimeoutMs`, else the SDK's default request timeout, and
+ * the caller's abort signal. On a stream `onProgress` is told of each
  * `report_progress` call as it completes; on a whole response, of each one the
  * response holds, once it has arrived.
  */
@@ -399,22 +385,29 @@ async function sendRequest(
   transport: AnthropicTransport,
   client: MessagesClient,
   request: Record<string, unknown>,
-  options: Pick<ChatOptions, 'onProgress' | 'stream'>
+  options: Pick<ChatOptions, 'onProgress' | 'stream' | 'wholeRequestTimeoutMs' | 'abortSignal'>
 ): Promise<CallResult> {
   const { onProgress } = options;
   const requestModel = typeof request.model === 'string' ? request.model : 'unknown';
   return withGenAISpan({ provider: transport.spanProvider, requestModel }, async () => {
     if (options.stream === false) {
-      const timeout = wholeRequestTimeoutMs(
-        request.max_tokens as number,
-        transport.sdkDefaultTimeoutMs
-      );
-      const message = await client.messages.create(
-        request as unknown as Anthropic.MessageCreateParamsNonStreaming,
-        { timeout }
-      );
+      const signal = options.abortSignal;
+      // A timeout is always passed: the SDK's `messages.create` computes one, and
+      // refuses a request it expects to be long, only when given none:
+      //   if (!body.stream && timeout == null) {
+      const timeout = options.wholeRequestTimeoutMs ?? transport.sdkDefaultTimeoutMs;
+      let message: Anthropic.Message & { _request_id?: string | null };
+      try {
+        message = await client.messages.create(
+          request as unknown as Anthropic.MessageCreateParamsNonStreaming,
+          { timeout, ...(signal && { signal }) }
+        );
+      } catch (err) {
+        throwIfAborted(signal);
+        throw err;
+      }
       if (onProgress) for (const block of message.content) reportProgress(onProgress, block);
-      return readMessage(message);
+      return readMessage(message, message._request_id);
     }
     // The cast goes through `unknown` because the SDK's MessageStreamParams
     // is a structural shape we can't match without pinning to its full
@@ -423,13 +416,19 @@ async function sendRequest(
       request as unknown as Parameters<typeof client.messages.stream>[0]
     );
     if (onProgress) stream.on('contentBlock', (block) => reportProgress(onProgress, block));
-    return readMessage(await stream.finalMessage());
+    const final = await stream.finalMessage();
+    return readMessage(final, stream.request_id);
   });
 }
 
 /** The result of one reply and the span's outcome for it, read the same way
- * whether the reply was streamed or sent whole. */
-function readMessage(final: Anthropic.Message): { result: CallResult; outcome: GenAISpanOutcome } {
+ * whether the reply was streamed or sent whole. `requestId` is the response's
+ * `request-id` header as the SDK gives it: `_request_id` on an awaited
+ * `messages.create`, `request_id` on a stream. */
+function readMessage(
+  final: Anthropic.Message,
+  requestId: string | null | undefined
+): { result: CallResult; outcome: GenAISpanOutcome } {
   const texts: string[] = [];
   const toolUses: ToolUse[] = [];
   const progressToolUses: { id: string; input: Record<string, unknown> }[] = [];
@@ -470,17 +469,15 @@ function readMessage(final: Anthropic.Message): { result: CallResult; outcome: G
     },
     stopReason: final.stop_reason ?? '',
     responseId: final.id,
+    providerRequestId: requestId ?? final.id,
   };
 
   return {
     result,
     outcome: {
-      // providerRequestId: neither `messages.stream` nor `messages.create` as
-      // called here exposes the response's request-id header, so the message
-      // id (`final.id`, the value of `responseId`) stands in for it.
       responseModel: final.model,
       responseId: final.id,
-      providerRequestId: final.id,
+      providerRequestId: result.providerRequestId,
       // Every input token, cached ones included: see spanInputTokensWithCache.
       inputTokens: spanInputTokensWithCache(
         u.input_tokens,
@@ -503,9 +500,8 @@ function shapeUsage(
   direction: ModelClass,
   route: CredentialRoute,
   modelId: string,
-  // Only chat()'s call sites pass this today — see chat()'s own call sites
-  // for why chatWithTools / chatWithToolLoop don't yet report it.
-  responseId?: string
+  // Passed by chat()'s call sites only; chatWithTools / chatWithToolLoop report none.
+  providerRequestId?: string
 ): TokenUsage {
   return {
     provider,
@@ -513,7 +509,7 @@ function shapeUsage(
     direction,
     route,
     ...raw,
-    providerRequestId: responseId,
+    providerRequestId,
   };
 }
 
@@ -625,7 +621,7 @@ export async function chat(
         modelClass,
         answer.route,
         modelId,
-        answer.responseId
+        answer.providerRequestId
       ),
       scope
     );
@@ -644,7 +640,7 @@ export async function chat(
           modelClass,
           combineRoutes(routesSeen),
           modelId,
-          answer.responseId
+          answer.providerRequestId
         ),
         stopReason: answer.stopReason,
         stopKind: anthropicStopKind(answer.stopReason),

@@ -433,8 +433,9 @@ export interface TokenUsage {
   /**
    * The provider's own id for this call, when `chat()`'s adapter can get
    * one — real, but not always a literal HTTP `request-id` header: the
-   * Anthropic adapter uses the message id (its streaming surface doesn't
-   * expose response headers); the OpenAI, DeepSeek and OpenAI-compatible
+   * Anthropic and Vertex adapters use the response's `request-id` header as
+   * the SDK gives it, streamed or whole, and the message id when the
+   * response carries no such header; the OpenAI, DeepSeek and OpenAI-compatible
    * adapters use the SDK response object's own `id` field. `undefined`
    * when the adapter has none to offer (currently: Google), and on every
    * adapter's `chatWithTools` / `chatWithToolLoop` paths, which don't yet
@@ -533,21 +534,37 @@ export interface ChatOptions {
    *
    * Acted on by `@verevoir/llm/anthropic` and `/vertex`, on `chat`,
    * `chatWithTools` and every call `chatWithToolLoop` makes. With `false`
-   * each request is the SDK's `messages.create`, given a `timeout` of the
-   * SDK's expected time for the output limit sent, never less than the
-   * SDK's default request timeout (`wholeRequestTimeoutMs` in
-   * `src/anthropic/adapter.ts` quotes the SDK's source for both). The reply
-   * is read exactly as a stream's final message is, so the text, tool
-   * calls, stop reason, usage and span are the same. The retry policy and
-   * `abortSignal` apply to it as to a stream; a whole request that times
-   * out is sent again as a stream that times out is. `onProgress` is called
-   * once the reply has arrived, once for each `report_progress` call it
-   * holds, rather than live.
+   * each request is the SDK's `messages.create`, given a timeout (see
+   * {@link ChatOptions.wholeRequestTimeoutMs}) and `abortSignal`, so an abort
+   * ends a whole request in flight. The reply is read exactly as a stream's
+   * final message is, so the text, tool calls, stop reason, usage and span
+   * are the same. The retry policy applies to it as to a stream; a whole
+   * request that times out is sent again at once, as a stream that times out
+   * is. `onProgress` is called once the reply has arrived, once for each
+   * `report_progress` call it holds, rather than live.
    *
    * `/claude-cli` accepts and ignores it, as it does `maxTokens`. Every
    * other adapter accepts and ignores it too.
    */
   stream?: boolean;
+  /**
+   * The timeout of a whole request (`stream: false`), a positive whole number
+   * of milliseconds. Absent, a whole request is given the SDK's own default
+   * request timeout, the `DEFAULT_TIMEOUT` of the route's client class. With
+   * `stream: false`, a value that is not a positive whole number is refused,
+   * with a plain error naming this option, before anything is sent.
+   *
+   * For a whole request only: a stream takes no notice of it. A reply that
+   * may take longer than the default should be streamed or given a longer
+   * timeout here. The SDK refuses an unstreamed request whose `max_tokens` it
+   * expects to take long only when the call gives no timeout; a whole
+   * request is always given one, so that refusal is set aside, which is the
+   * caller's choice when it asks for a whole reply.
+   *
+   * Acted on by `@verevoir/llm/anthropic` and `/vertex`; every other adapter
+   * accepts and ignores it.
+   */
+  wholeRequestTimeoutMs?: number;
   /**
    * Optional control over provider prompt caching for this call.
    *
@@ -646,15 +663,18 @@ export interface ChatOptions {
    * Optional `AbortSignal` for cancelling the call. When the signal
    * is aborted, the adapter throws the signal's `reason` (or a
    * generic AbortError when none was provided). Checked between
-   * loop iterations in `chatWithToolLoop` — in-flight LLM calls
-   * complete and their tokens are still recorded, but no further
-   * iterations start once the signal is aborted.
+   * loop iterations in `chatWithToolLoop` — an in-flight LLM call that
+   * is not ended by the abort (below) completes and its tokens are
+   * recorded, but no further iterations start once the signal is aborted.
    *
    * On the adapters that send through the `openai` SDK (`/openai`,
    * `/deepseek`, `/samba`, `/mistral`, `/vertex-openai`) or the
    * Anthropic SDK (`/anthropic`, `/vertex`) it is also checked before
    * every request and through every wait of the retry policy: an abort
-   * ends a wait at once, and no retry is sent.
+   * ends a wait at once, and no retry is sent. On `/anthropic` and
+   * `/vertex` a whole request (`stream: false`) is also handed the signal:
+   * an abort ends that request in flight, and the call rejects with the
+   * signal's `reason`. A stream is not handed it, and runs to its own end.
    *
    * The canonical use case: an `onUsage` hook that aborts the
    * controller when an aggregate budget is exceeded. The hook's own

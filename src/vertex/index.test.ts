@@ -14,7 +14,12 @@ import {
 vi.mock('@anthropic-ai/vertex-sdk', () => import('../test-support/anthropic-vertex-sdk.js'));
 vi.mock('@anthropic-ai/sdk', () => import('../test-support/anthropic-sdk.js'));
 
-import { vertexCreate, vertexStream, vertexCtor } from '../test-support/anthropic-vertex-sdk.js';
+import {
+  AnthropicVertex,
+  vertexCreate,
+  vertexStream,
+  vertexCtor,
+} from '../test-support/anthropic-vertex-sdk.js';
 import {
   ANTHROPIC_ZERO_USAGE as ZERO_USAGE,
   anthropicCreate as directCreate,
@@ -309,6 +314,14 @@ describe('@verevoir/llm/vertex — a request sent whole', () => {
       directCreate: 0,
       directCtor: 0,
     });
+  });
+
+  it("with no wholeRequestTimeoutMs, passes exactly the Vertex client's SDK default request timeout", async () => {
+    vertexCreate.mockResolvedValue(messageOf([{ type: 'text', text: 'whole' }], 'end_turn'));
+
+    await chat({ ...BASE, stream: false });
+
+    expect(vertexCreate.mock.calls[0][1]).toEqual({ timeout: AnthropicVertex.DEFAULT_TIMEOUT });
   });
 });
 

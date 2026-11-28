@@ -74,18 +74,24 @@ for a proxy or transport that does not carry server-sent events. The default,
 - **The same reply.** The response is read exactly as a stream's final message
   is: the same text, tool calls, `stopReason`, `stopKind` and usage, the
   five-minute / one-hour cache-write split included, and the same span.
-- **The timeout.** The Anthropic SDK refuses an unstreamed request whose
-  `max_tokens` it expects to take longer than its default request timeout,
-  unless the call gives a timeout of its own. Each whole request is given one:
-  the SDK's expected time for the `max_tokens` sent, an hour per 128,000
-  tokens, computed as the SDK computes it, and never less than the SDK's
-  default request timeout (`DEFAULT_TIMEOUT`, read from the SDK).
-- **Retries and abort.** A whole request is retried by the policy below exactly
-  as a stream is, and `abortSignal` acts on it as on a stream. A whole request
-  that times out is sent again as a timed-out stream is: at once, and at most
-  `TIMEOUT_RETRIES` times (`src/retry-policy.ts`). One that is never answered
-  is therefore given up after `1 + TIMEOUT_RETRIES` requests, so after up to
-  `1 + TIMEOUT_RETRIES` times its timeout.
+- **The timeout.** Each whole request is given `wholeRequestTimeoutMs`, a
+  positive whole number of milliseconds, when the call sets it, and otherwise
+  the SDK's own default request timeout (`DEFAULT_TIMEOUT` of the route's
+  client class, read from the SDK). Any other value is refused, with an error
+  naming the option, before anything is sent. A stream takes no notice of the
+  option. The SDK refuses an unstreamed request whose `max_tokens` it expects
+  to take long only when the call gives no timeout; a whole request always has
+  one, so that refusal is set aside. A reply that may take longer than the
+  default should be streamed or given a longer `wholeRequestTimeoutMs`.
+- **Retries.** A whole request is retried by the policy below exactly as a
+  stream is. One that times out is sent again at once, at most
+  `TIMEOUT_RETRIES` times (`src/retry-policy.ts`), so one that is never
+  answered is given up after `1 + TIMEOUT_RETRIES` requests.
+- **Abort.** `abortSignal` is handed to the whole request itself: an abort ends
+  it in flight, it is not sent again, and the call rejects with the signal's
+  own `reason`. A stream is not handed the signal (see "An abort" below).
+- **`providerRequestId`** is the response's `request-id` header, which the SDK
+  gives on a whole response as on a stream; the message id when there is none.
 - **`onProgress`** needs the stream to report live. With `stream: false` it is
   called once the reply has arrived, once for each `report_progress` call the
   reply holds.
@@ -285,7 +291,8 @@ each request of the loop separately):
 3. **A request timeout** is retried at once, with no wait, and at most 2 of a
    call's retries follow a timeout. A request the SDK gave up waiting on has
    already run to the SDK's request timeout, 10 minutes by default, which these
-   adapters do not change.
+   adapters do not change except for a whole request given
+   `wholeRequestTimeoutMs`.
 4. **Nothing else** is retried, and an abort ends a wait and stops retrying.
 
 - **The bounds.** From the rules, every call, whatever mix of failures it meets,
@@ -301,8 +308,10 @@ each request of the loop separately):
   after the first is preceded by one `onRetry` call.
 - **An abort.** Once `abortSignal` is aborted no request is started. Aborted
   before the first request, the call sends nothing. Aborted during a wait, the
-  wait ends at once. Aborted while a request is in flight, that request is not
-  cut short, because the signal is not handed to the SDK: if it succeeds, `chat`
+  wait ends at once. Aborted while a whole request (`stream: false`) is in
+  flight on `/anthropic` or `/vertex`, that request ends at once, as the signal
+  is handed to it. Aborted while any other request is in flight, that request is
+  not cut short, because the signal is not handed to the SDK: if it succeeds, `chat`
   and `chatWithTools` return its reply and `chatWithToolLoop` stops before its
   next request; if it fails in a retried way it is not sent again and `onRetry`
   is not called. A request that is never answered can therefore run for up to

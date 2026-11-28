@@ -246,9 +246,10 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
  * `signal` is the caller's `AbortSignal`. Once it is aborted no request is
  * started: an attempt is not made, a wait in progress ends at once, and a
  * request that fails in a retried way is not retried and `onRetry` is not
- * told. Each of these throws what {@link throwIfAborted} throws. The signal
- * is not handed to `call`: a request already sent runs to its own end, and
- * its result is returned if it succeeds.
+ * told. Each of these throws what {@link throwIfAborted} throws. The policy
+ * does not hand the signal to `call`: a request already sent runs to its own
+ * end, unless `call` was given the signal itself (the Anthropic adapter's whole
+ * request is), and its result is returned if it succeeds.
  */
 export async function callWithRetries<T>(
   call: () => Promise<T>,

@@ -206,13 +206,20 @@ for (`'reasoning'` when none was given).
 send each request of `chat`, `chatWithTools` and `chatWithToolLoop` as one
 whole response (`messages.create`) instead of a stream, for a transport that
 does not carry server-sent events. The reply is read as a stream's final
-message is (same text, tool uses, stop reason, usage and span). Each such
-request is given a timeout of the SDK's expected time for the `max_tokens`
-sent, never less than the SDK's `DEFAULT_TIMEOUT`, and is retried and aborted
-as a stream is; a timed-out one is sent again at once, at most
-`TIMEOUT_RETRIES` times. `onProgress` is called once the reply has arrived,
-for each `report_progress` call it holds. `/claude-cli` and every other
-adapter accept and ignore it.
+message is (same text, tool uses, stop reason, usage and span;
+`providerRequestId` is the response's `request-id` header, on either path,
+else the message id). Each such request is given
+`ChatOptions.wholeRequestTimeoutMs` (a positive whole number of milliseconds;
+any other value is refused, naming the option, before anything is sent), else
+the SDK's own default request timeout, `DEFAULT_TIMEOUT` of the route's client
+class. A stream takes no notice of that option. Because a timeout is always
+given, the SDK's own refusal of an unstreamed request it expects to be long is
+set aside: a reply that may outlast the default should be streamed or given a
+longer timeout. A whole request is retried as a stream is (a timed-out one sent
+again at once, at most `TIMEOUT_RETRIES` times), and is handed `abortSignal`,
+so an abort ends it in flight with the signal's `reason`. `onProgress` is
+called once the reply has arrived, for each `report_progress` call it holds.
+`/claude-cli` and every other adapter accept and ignore both options.
 
 ## Tool calling
 
@@ -306,15 +313,17 @@ mix of failures it meets: at most 4 requests, at most 155 seconds of waiting
 in all, at most 3 request timeouts. Each is reached: a request that fails
 every time with a status or a connection failure is given up after 4 requests
 and 155 seconds of waiting, plus the requests' own time; one that is never
-answered runs each request to the SDK's 10-minute timeout and is given up
-after 3 requests, 30 minutes. `onRetry` is called once before each retry
+answered runs each request to the SDK's 10-minute timeout (a whole request,
+to its `wholeRequestTimeoutMs` when given) and is given up after 3 requests,
+30 minutes. `onRetry` is called once before each retry
 (`attempt` from 1, `maxAttempts` 3, `delayMs` the wait, 0 after a request
 timeout, `reason`).
 An aborted `abortSignal` stops the policy: no request is started once it is
 aborted, a wait in progress ends at once, and the call rejects with the
-signal's `reason`. The signal is not handed to the SDK, so a request in
-flight is not cut short: it can run to the SDK's timeout after the abort, and
-if it succeeds `chat` / `chatWithTools` return its reply. The waits are the
+signal's `reason`. The signal is handed to the SDK only for a whole request
+(`stream: false`) on `/anthropic` and `/vertex`, which an abort ends in flight;
+any other request in flight is not cut short: it can run to the SDK's timeout
+after the abort, and if it succeeds `chat` / `chatWithTools` return its reply. The waits are the
 library's waits for a provider outage, applied as they stand to connection
 failures and every retried status, and not tuned for those. Known difference
 from the SDKs' own retries: `Retry-After` is not honoured; the waits are
