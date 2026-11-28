@@ -350,11 +350,11 @@ export interface CallResult {
 }
 
 /**
- * One site. `site`, `adapter`, `call`, `answer` and `invoke` are read by both
- * suites. `span-usage.test.ts` alone reads `shape`, `spanProvider`,
- * `usageProvider`, `route`, `toleratesNoUsage`, `reasoningOnlyOutput`, `scope`
- * and `providerRequestId`; `stop-kind.test.ts` alone reads `stops`, `cutOff`,
- * `throwsEmpty` and `emptyMessage`. Every column is set on every site it
+ * One site. `site`, `answer` and `invoke` are read by both suites.
+ * `span-usage.test.ts` alone reads `shape`, `spanProvider`, `usageProvider`,
+ * `route`, `toleratesNoUsage`, `reasoningOnlyOutput`, `scope` and
+ * `providerRequestId`; `stop-kind.test.ts` alone reads `adapter`, `call`,
+ * `stops`, `cutOff`, `throwsEmpty` and `emptyMessage`. Every column is set on every site it
  * applies to; an optional column left unset is one the site has no value for.
  */
 export interface Site {
