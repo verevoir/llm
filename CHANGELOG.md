@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.50.0] — 2026-11-28
 
 **`TokenUsage.unreported` names the token counts a provider's reply did not carry**, on `@verevoir/llm/anthropic` and `/vertex`, so a count the provider left out can be told from one it reported as 0. `UsageCountName`, the type of its entries, is exported.
 
