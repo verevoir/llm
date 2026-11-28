@@ -400,6 +400,13 @@ export type CostInvalidKind =
   'negative' | 'non-finite' | 'string' | 'boolean' | 'null' | 'array' | 'object';
 
 /**
+ * The four token counts a {@link TokenUsage} carries. The order declared here
+ * is the order {@link TokenUsage.unreported} lists them in.
+ */
+export type UsageCountName =
+  'inputTokens' | 'outputTokens' | 'cacheCreationInputTokens' | 'cacheReadInputTokens';
+
+/**
  * Per-call token + provenance record. Returned alongside every reply.
  * The (provider, model, direction) triple is the model-direction grid
  * used for cost rollups.
@@ -452,6 +459,22 @@ export interface TokenUsage {
    * {@link cacheCreationEphemeral5mInputTokens}.
    */
   cacheCreationEphemeral1hInputTokens?: number;
+  /**
+   * The counts the provider's reply did not carry (missing or `null`). Such a
+   * count's number field above is still 0, so this is how a caller tells a
+   * count the provider did not send apart from one it sent as 0. A count
+   * reported as 0 is not listed.
+   *
+   * In {@link UsageCountName} order, with no duplicates; absent (not `[]`)
+   * when all four counts were reported. A summed usage (a `chat` continued
+   * after a progress-only reply, `chatWithToolLoop`) lists every count any
+   * call in the sum left out, while each call's `onUsage` lists only that
+   * call's own.
+   *
+   * Only `@verevoir/llm/anthropic` and `@verevoir/llm/vertex` set it. On every
+   * other adapter its absence means "not examined", not "all reported".
+   */
+  unreported?: readonly UsageCountName[];
   /**
    * The provider's own id for this call, when `chat()`'s adapter can get
    * one — real, but not always a literal HTTP `request-id` header: the
