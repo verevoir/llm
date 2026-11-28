@@ -442,30 +442,46 @@ by the same code: the same system and message blocks, the same cache breakpoints
 for each `cache` value (`'none' | 'default' | 'prefix'`), the same tool loop and
 retries, `image` / `document` content blocks included. What differs:
 
-- **Credentials.** Authentication is Google Cloud's standard credentials flow,
-  run by the Vertex SDK, or a fixed token (below). There is no API key: a per-call `apiKey` is refused
-  with a plain error, and `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` are
-  never read, so the direct adapter's subscription-token identity and its
-  fallback to the metered key do not exist on this route.
+- **Credentials.** Authentication is a fixed token when
+  `ANTHROPIC_VERTEX_ACCESS_TOKEN` is set (below), and otherwise Google Cloud's
+  standard credentials flow, run by the Vertex SDK. There is no API key: a
+  per-call `apiKey` is refused with a plain error, and `ANTHROPIC_API_KEY` and
+  `CLAUDE_CODE_OAUTH_TOKEN` are never read, so the direct adapter's
+  subscription-token identity and its fallback to the metered key do not exist
+  on this route.
 - **Project and region.** `ChatOptions` has no field for them; they come from
   the environment variables the Vertex SDK itself reads,
   `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`, read on each call. If
   either is unset or blank the call is refused before anything is sent, with a
   plain error that names the variable and no value
   (`No Vertex AI region: set CLOUD_ML_REGION.`, and the same for the project).
-  One client is kept and reused for as long as both stay the same, and the
-  two settings below.
+  One client is kept and reused for as long as these two and the two settings
+  below stay the same.
 - **Another address, and a fixed token.** Two more environment variables, also
   read on each call:
 
-  | Variable                        | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-  | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `ANTHROPIC_VERTEX_BASE_URL`     | The address requests go to — a gateway, a proxy, a local stand-in — version segment included, as in the default `https://<region>-aiplatform.googleapis.com/v1`. The Vertex SDK adds `/projects/<project>/locations/<region>/publishers/anthropic/models/<model>:streamRawPredict` after it, or `:rawPredict` for a request sent whole (its `const specifier = stream ? 'streamRawPredict' : 'rawPredict';`). Like the other base-address overrides, its form is not checked. |
-  | `ANTHROPIC_VERTEX_ACCESS_TOKEN` | A fixed access token. Every request carries `Authorization: Bearer <token>`, and no Google Cloud credential is looked for. The token appears in no error the library throws and no span.                                                                                                                                                                                                                                                                                      |
+  | Variable                        | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+  | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `ANTHROPIC_VERTEX_BASE_URL`     | The address requests go to — a gateway, a proxy, a local stand-in — version segment included. The Vertex SDK adds `/projects/<project>/locations/<region>/publishers/anthropic/models/<model>:streamRawPredict` after it. Like the other base-address overrides, its form is not checked. **With no fixed token set, the Google Cloud access token from the standard credentials flow is sent to this address.**                                                                                                                                      |
+  | `ANTHROPIC_VERTEX_ACCESS_TOKEN` | A fixed access token. Every request carries `Authorization: Bearer <token>` as its only auth header, and no Google Cloud credential is looked for. **The library only forwards the token, so it is as long-lived as whoever issued it made it.** Set but blank, or holding a character outside printable ASCII (a newline, a control character), it is refused before any client is built, with a plain error that names the variable. The token appears in no error the library throws, no log line and no span. Not set, the credentials flow runs. |
 
   Project and region are required with either, as both are in the path; a
   stand-in takes any plain value. `route` is `'google-cloud'`. With neither
-  set the client is built exactly as above.
+  set the client is built exactly as above, and the Vertex SDK picks the
+  address from the region, in its constructor:
+
+  ```js
+  case 'global':
+      baseURL = 'https://aiplatform.googleapis.com/v1';
+  case 'us':
+      baseURL = 'https://aiplatform.us.rep.googleapis.com/v1';
+  case 'eu':
+      baseURL = 'https://aiplatform.eu.rep.googleapis.com/v1';
+  default:
+      baseURL = `https://${region}-aiplatform.googleapis.com/v1`;
+  ```
+
+  (`@anthropic-ai/vertex-sdk` 1.1.3, `client.mjs`, its `break`s left out).
 
 - **Model names.** The name is sent exactly as given: `model` when set,
   otherwise the Anthropic catalogue's id for the `modelClass`. There is no

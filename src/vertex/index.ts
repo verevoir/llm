@@ -8,13 +8,14 @@
  * `./client.js`). Importing this subpath requires `@anthropic-ai/vertex-sdk` as
  * a peer dependency on the consumer; no other subpath imports it.
  *
- * Authentication is Google Cloud's standard credentials flow, run by the Vertex
- * SDK. There is no API key: a per-call `apiKey` is refused, and
+ * Authentication is a fixed bearer token from `ANTHROPIC_VERTEX_ACCESS_TOKEN`
+ * when that is set, and otherwise Google Cloud's standard credentials flow, run
+ * by the Vertex SDK. There is no API key: a per-call `apiKey` is refused, and
  * `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` are never read. The project
  * and region come from the environment variables the Vertex SDK itself reads,
  * `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`. `ANTHROPIC_VERTEX_BASE_URL`
- * sends requests to another address, and `ANTHROPIC_VERTEX_ACCESS_TOKEN` gives a
- * fixed bearer token in place of the Google Cloud credentials flow.
+ * sends requests, and with them whichever credential the call carries, to
+ * another address.
  *
  * The model name is sent as given: `ChatOptions.model` when set, otherwise the
  * Anthropic catalogue's id for the `modelClass`. Nothing maps a name to a
@@ -42,9 +43,9 @@ export const PROVIDER = 'vertex';
 
 export type { ContentBlock };
 
-// No `switchCredentialAfter`: this route has one credential mechanism, so a
-// failed call is never made again on another. No `systemPrefix`: nothing about
-// Google Cloud authentication adds a block to a request.
+// No `switchCredentialAfter`: a client has one credential, the fixed token or
+// Google Cloud's, so a failed call is never made again on another. No
+// `systemPrefix`: neither credential adds a block to a request.
 const transport: adapter.AnthropicTransport = {
   provider: PROVIDER,
   spanProvider: GEN_AI_PROVIDER_GCP_VERTEX_AI,

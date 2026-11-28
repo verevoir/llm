@@ -25,15 +25,19 @@ SDK does not enter your bundle.
   retries and the usage figures (cache writes and reads and the five-minute /
   one-hour split included) are the Anthropic adapter's own, from one shared
   implementation.
-  Authentication is Google Cloud's standard credentials flow, run by the Vertex
-  SDK; there is no API key (a per-call `apiKey` is refused, and
+  Authentication is a fixed bearer token from `ANTHROPIC_VERTEX_ACCESS_TOKEN`
+  when that is set, else Google Cloud's standard credentials flow, run by the
+  Vertex SDK; there is no API key (a per-call `apiKey` is refused, and
   `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` are never read). The project
   and region come from `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`
   (`ChatOptions` has no field for them); a missing one is refused before any
   call with a plain error naming the variable. `ANTHROPIC_VERTEX_BASE_URL`
-  sends requests to another address (version segment included), and
-  `ANTHROPIC_VERTEX_ACCESS_TOKEN` gives every request a fixed bearer token in
-  place of the Google Cloud credentials flow. The model name is sent exactly
+  sends requests to another address (version segment included); with no fixed
+  token, the Google Cloud access token is sent to that address.
+  `ANTHROPIC_VERTEX_ACCESS_TOKEN` gives every request a fixed bearer token,
+  forwarded as given (as long-lived as its issuer made it); set but blank, or
+  holding a character outside printable ASCII, it is refused with a plain error
+  naming the variable. The model name is sent exactly
   as given — `model` when set, else the Anthropic catalogue's id for the
   `modelClass` — with no mapping: where Vertex AI names a model differently,
   pass that name as `model`. `TokenUsage.provider` is `'vertex'` and `route` is

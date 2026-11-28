@@ -58,6 +58,10 @@ const TOOL: ToolDef = {
 
 const BASE: ChatOptions = { systemPrompt: 'sys', turns: [{ role: 'user', content: 'hello' }] };
 
+const BLANK_TOKEN = 'ANTHROPIC_VERTEX_ACCESS_TOKEN is set but blank: give it a token, or unset it.';
+const UNSENDABLE_TOKEN =
+  'ANTHROPIC_VERTEX_ACCESS_TOKEN holds a character outside printable ASCII, which a header cannot carry.';
+
 const ENV = [
   'ANTHROPIC_VERTEX_PROJECT_ID',
   'CLOUD_ML_REGION',
@@ -158,6 +162,12 @@ describe('@verevoir/llm/vertex — credentials and addressing', () => {
     ],
     ['CLOUD_ML_REGION', undefined, 'No Vertex AI region: set CLOUD_ML_REGION.'],
     ['CLOUD_ML_REGION', '   ', 'No Vertex AI region: set CLOUD_ML_REGION.'],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', '', BLANK_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', ' \t ', BLANK_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', 'tok\nen-value', UNSENDABLE_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', 'tok\x07en-value', UNSENDABLE_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', 'tok\x7fen-value', UNSENDABLE_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', 'tokén-value', UNSENDABLE_TOKEN],
   ])('refuses before any call when %s is %j', async (name, value, message) => {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
@@ -186,7 +196,7 @@ describe('@verevoir/llm/vertex — credentials and addressing', () => {
     );
 
     expect((err as Error).message).toBe(
-      'Vertex AI takes no API key: it authenticates with Google Cloud credentials. Remove the per-call apiKey.'
+      'Vertex AI takes no API key: it authenticates with Google Cloud credentials, or with ANTHROPIC_VERTEX_ACCESS_TOKEN when that is set. Remove the per-call apiKey.'
     );
     expect(vertexCtor).not.toHaveBeenCalled();
     expect(directCtor).not.toHaveBeenCalled();
@@ -248,14 +258,17 @@ describe('@verevoir/llm/vertex — credentials and addressing', () => {
 
     const reply = await chat(BASE);
 
-    expect(reply.usage.route).toBe('google-cloud');
     const [[options]] = vertexCtor.mock.calls;
-    expect(Object.keys(options).sort()).toEqual(
-      ['authClient', 'maxRetries', 'projectId', 'region'].sort()
-    );
-    expect(options).not.toHaveProperty('googleAuth');
     const headers: Headers = await options.authClient.getRequestHeaders();
-    expect([...headers.entries()]).toEqual([['authorization', 'Bearer fixed-token']]);
+    expect({
+      route: reply.usage.route,
+      optionNames: Object.keys(options).sort(),
+      headers: [...headers.entries()],
+    }).toStrictEqual({
+      route: 'google-cloud',
+      optionNames: ['authClient', 'maxRetries', 'projectId', 'region'],
+      headers: [['authorization', 'Bearer fixed-token']],
+    });
   });
 
   it.each([

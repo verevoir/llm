@@ -356,8 +356,10 @@ export interface Turn {
  * {@link ChatWithToolLoopResult.usage}, which sums usage across several
  * underlying calls) whose calls did not all use the same route — reported
  * rather than picking one arbitrarily and hiding that the other happened.
- * `'google-cloud'` is Google Cloud's standard credentials flow, with no API
- * key — the `@verevoir/llm/vertex` and `@verevoir/llm/vertex-openai` routes.
+ * `'google-cloud'` is a Vertex AI route, with no API key — the
+ * `@verevoir/llm/vertex` and `@verevoir/llm/vertex-openai` routes. Its
+ * credential is Google Cloud's standard credentials flow, or, on
+ * `@verevoir/llm/vertex`, the fixed token `ANTHROPIC_VERTEX_ACCESS_TOKEN`.
  *
  * New adapters or new mechanisms add new values here rather than reusing
  * one that does not describe them.
