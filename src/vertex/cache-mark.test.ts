@@ -1,9 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-// Caller-placed cache marks on /vertex, held here as on /anthropic
-// (src/anthropic/cache-mark.test.ts). Edge cases of the shared buildRequest
-// (empty-block turns, `cacheMark: false`, the four-breakpoint boundary) are held
-// only in the /anthropic file.
+// Caller-placed cache marks on /vertex, held here as on /anthropic. The edge
+// cases of the shared buildRequest (empty-block turns, `cacheMark: false`, the
+// four-breakpoint boundary) are held in src/anthropic/cache-mark.test.ts alone.
 vi.mock('@anthropic-ai/vertex-sdk', () => import('../test-support/anthropic-vertex-sdk.js'));
 vi.mock('@anthropic-ai/sdk', () => import('../test-support/anthropic-sdk.js'));
 
@@ -171,7 +170,7 @@ describe('vertex caller-placed cache marks', () => {
     ]);
   });
 
-  it('an unmarked request is unchanged on every call shape on /vertex', async () => {
+  it('an unmarked request carries the marks the adapter places by itself, on every call shape on /vertex', async () => {
     const turns: Turn[] = [{ role: 'user', content: 'q' }];
     const sysBlock = { type: 'text', text: 'sys', cache_control: EPHEMERAL };
     vertexStream

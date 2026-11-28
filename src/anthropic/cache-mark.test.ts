@@ -265,7 +265,7 @@ describe('anthropic caller-placed cache marks', () => {
     }
   );
 
-  it('an unmarked request is unchanged on every call shape', async () => {
+  it('an unmarked request carries the marks the adapter places by itself, on every call shape', async () => {
     const turns: Turn[] = [{ role: 'user', content: 'q' }];
     const sysBlock = { type: 'text', text: 'sys', cache_control: EPHEMERAL };
     mockStream

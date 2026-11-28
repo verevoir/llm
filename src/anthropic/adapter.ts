@@ -255,7 +255,7 @@ function withConversationCacheBreakpoint(
  * A copy of `message` whose last content block carries `cacheControl`.
  * String content becomes one text block (an empty string included); an
  * array is copied with its last block marked; an empty array has no block
- * to mark and is returned unchanged. The input is never mutated.
+ * to mark and is returned as it is. The input is never mutated.
  */
 function withLastBlockMarked(message: WireMessage, cacheControl: CacheControl): WireMessage {
   if (typeof message.content === 'string') {
@@ -934,10 +934,9 @@ export async function chatWithToolLoop(
         systemPrompt: options.systemPrompt,
         turns: messages,
         tools: augmentedTools,
-        // Each iteration re-sends the growing history; a breakpoint on
-        // the last message lets the next iteration read this prefix
-        // from cache instead of reprocessing it (unless the caller marked
-        // a turn).
+        // Each iteration re-sends the growing history; a breakpoint on the last
+        // message lets the next read this prefix from cache, unless the caller
+        // marked a turn.
         cacheConversation: true,
         cache: options.cache,
         systemPrefix,
