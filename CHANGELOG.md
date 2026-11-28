@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.49.0] — 2026-11-28
 
 **`ChatOptions.stream: false` asks `@verevoir/llm/anthropic` and `/vertex` for the reply as one whole response instead of a stream**, for a proxy or transport that does not carry server-sent events. The default is `true`: a caller who does not set it gets a stream.
 
