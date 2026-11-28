@@ -22,6 +22,7 @@ import {
   TIMEOUT_RETRIES,
   callWithRetries,
   retriableReason,
+  validateMaxRetries,
 } from './retry-policy.js';
 
 /** The error the SDK builds for a response of this status and these headers. */
@@ -268,16 +269,19 @@ interface Ending {
 
 /** Start `callWithRetries` over `call`, and keep how it ends and what
  * `onRetry` is told. Nothing is awaited: the test moves the fake clock. */
-function start(call: () => Promise<unknown>, signal?: AbortSignal) {
+function start(call: () => Promise<unknown>, signal?: AbortSignal, maxRetries?: number) {
   const calls = vi.fn(call);
   const retries: ChatRetryInfo[] = [];
   const ending: Ending = { settled: false };
   const onRetry = async (info: ChatRetryInfo) => {
     retries.push(info);
   };
-  const made = signal
-    ? callWithRetries(calls, 'P', onRetry, signal)
-    : callWithRetries(calls, 'P', onRetry);
+  const made =
+    maxRetries !== undefined
+      ? callWithRetries(calls, 'P', onRetry, signal, maxRetries)
+      : signal
+        ? callWithRetries(calls, 'P', onRetry, signal)
+        : callWithRetries(calls, 'P', onRetry);
   made.then(
     (value) => Object.assign(ending, { settled: true, value }),
     (error: unknown) => Object.assign(ending, { settled: true, error })
@@ -299,6 +303,27 @@ function failInTurn(errors: unknown[]): () => Promise<never> {
     throw errors[Math.min(n++, errors.length - 1)];
   };
 }
+
+describe('validateMaxRetries', () => {
+  it('returns RETRY_BACKOFFS_MS.length when left out', () => {
+    expect(validateMaxRetries(undefined)).toBe(RETRY_BACKOFFS_MS.length);
+  });
+
+  it("returns each whole number from 0 to the list's length", () => {
+    const valid = Array.from({ length: RETRY_BACKOFFS_MS.length + 1 }, (_, i) => i);
+    expect(valid.map(validateMaxRetries)).toEqual(valid);
+  });
+
+  it.each([-1, RETRY_BACKOFFS_MS.length + 1, 1.5, NaN, Infinity, '2', null])(
+    'refuses %j with a RangeError whose message names the option and not the value',
+    (value) => {
+      expect(() => validateMaxRetries(value)).toThrow(RangeError);
+      expect(() => validateMaxRetries(value)).toThrow(
+        new RangeError('maxRetries must be a whole number from 0 to 3')
+      );
+    }
+  );
+});
 
 describe('callWithRetries', () => {
   beforeEach(() => {
@@ -409,16 +434,20 @@ describe('callWithRetries', () => {
 
     /** Run one script to its end. Gap `i` is the time between failure `i`
      * and its retry, so the gaps split by the kind of failure before them. */
-    async function run({ failures, then, name }: Script): Promise<Outcome> {
+    async function run({ failures, then, name }: Script, maxRetries?: number): Promise<Outcome> {
       const met: Kind[] = [];
       const sentAt: number[] = [];
-      const { retries: told, ending } = start(async () => {
-        sentAt.push(Date.now());
-        const kind = failures[sentAt.length - 1] ?? (then === 'failure' ? failures.at(-1) : null);
-        if (!kind) return 'reply';
-        met.push(kind);
-        throw KINDS[kind]();
-      });
+      const { retries: told, ending } = start(
+        async () => {
+          sentAt.push(Date.now());
+          const kind = failures[sentAt.length - 1] ?? (then === 'failure' ? failures.at(-1) : null);
+          if (!kind) return 'reply';
+          met.push(kind);
+          throw KINDS[kind]();
+        },
+        undefined,
+        maxRetries
+      );
       await vi.runAllTimersAsync();
       const gaps = sentAt.slice(1).map((at, i) => at - sentAt[i]);
       const afterTimeout = gaps.filter((_, i) => met[i] === 'timeout');
@@ -550,6 +579,88 @@ describe('callWithRetries', () => {
           })
         ).toEqual([]);
       });
+    });
+
+    describe.each([0, 1, 2])('with maxRetries %i', (n) => {
+      const given: Outcome[] = [];
+      beforeAll(async () => {
+        vi.useFakeTimers();
+        for (const script of scripts(2 + n)) given.push(await run(script, n));
+        vi.useRealTimers();
+      });
+
+      const offenders = (broken: (o: Outcome) => string | false) =>
+        given.flatMap((o) => {
+          const what = broken(o);
+          return what === false ? [] : [`${o.name}: ${what}`];
+        });
+
+      it('no call exceeds 1 + N requests', () => {
+        expect(offenders((o) => o.requests > 1 + n && `${o.requests} requests`)).toEqual([]);
+      });
+
+      it('no call waits longer in all than the sum of the first N waits', () => {
+        const most = sum(RETRY_BACKOFFS_MS.slice(0, n));
+        expect(offenders((o) => sum(o.gaps) > most && `waited ${sum(o.gaps)} ms`)).toEqual([]);
+      });
+
+      it('no call meets more than 1 + min(TIMEOUT_RETRIES, N) timeouts', () => {
+        const most = 1 + Math.min(TIMEOUT_RETRIES, n);
+        expect(offenders((o) => timeouts(o) > most && `${timeouts(o)} timeouts`)).toEqual([]);
+      });
+
+      it('onRetry is told maxAttempts N each time', () => {
+        expect(
+          offenders((o) => o.told.some((t) => t.maxAttempts !== n) && 'told another maxAttempts')
+        ).toEqual([]);
+      });
+    });
+  });
+
+  describe('with a maxRetries', () => {
+    it('2 over a 429 every time makes three calls, waiting 5000 then 30000', async () => {
+      const began = Date.now();
+      const { calls, retries, ending } = start(fail(sdkError(429)), undefined, 2);
+
+      await vi.runAllTimersAsync();
+
+      expect((ending.error as APIError).status).toBe(429);
+      expect(calls).toHaveBeenCalledTimes(3);
+      expect(retries.map((r) => [r.attempt, r.maxAttempts, r.delayMs])).toEqual([
+        [1, 2, 5000],
+        [2, 2, 30000],
+      ]);
+      expect(Date.now() - began).toBe(35000);
+    });
+
+    it('0 makes one call and onRetry is never told', async () => {
+      const { calls, retries, ending } = start(fail(sdkError(429)), undefined, 0);
+
+      await vi.runAllTimersAsync();
+
+      expect((ending.error as APIError).status).toBe(429);
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(retries).toEqual([]);
+    });
+
+    it('1 over a timeout every time makes two calls', async () => {
+      const { calls, retries, ending } = start(fail(new APIConnectionTimeoutError()), undefined, 1);
+
+      await vi.runAllTimersAsync();
+
+      expect(ending.error).toBeInstanceOf(APIConnectionTimeoutError);
+      expect(calls).toHaveBeenCalledTimes(2);
+      expect(retries.map((r) => [r.attempt, r.maxAttempts, r.delayMs])).toEqual([[1, 1, 0]]);
+    });
+
+    it('an invalid maxRetries rejects with no call made', async () => {
+      const { calls, retries, ending } = start(async () => 'reply', undefined, 4);
+
+      await vi.runAllTimersAsync();
+
+      expect(ending.error).toEqual(new RangeError('maxRetries must be a whole number from 0 to 3'));
+      expect(calls).not.toHaveBeenCalled();
+      expect(retries).toEqual([]);
     });
   });
 
@@ -738,6 +849,13 @@ describe('the figures the README states are those of the constants', () => {
       `makes at most ${requests} requests, waits at most ${waited} seconds in all ` +
         `(${Math.floor(waited / 60)} minutes ${waited % 60} seconds), and meets at most ` +
         `${timeoutRequests} request timeouts`
+    );
+  });
+
+  it('the bounds of a call that gives maxRetries', () => {
+    expectReadmeToState(
+      `A call that gives \`maxRetries\` N makes at most 1 + N requests, waits in all at most ` +
+        `the first N waits of the list, and meets at most 1 + min(${TIMEOUT_RETRIES}, N) request timeouts`
     );
   });
 

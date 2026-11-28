@@ -535,7 +535,7 @@ export interface ProgressInfo {
 export interface ChatRetryInfo {
   /** 1-indexed retry attempt; the original call is attempt 0. */
   attempt: number;
-  /** The most retries that will be made before giving up. */
+  /** The most retries that will be made before giving up: the call's `maxRetries`, 3 when not given. */
   maxAttempts: number;
   /** Milliseconds we're about to wait before this retry. */
   delayMs: number;
@@ -701,6 +701,24 @@ export interface ChatOptions {
    * never lets a callback failure block the retry.
    */
   onRetry?: (info: ChatRetryInfo) => Promise<void>;
+  /**
+   * The most retries the library makes of a failed request: a whole number
+   * from 0 to 3 (the number of waits in the retry policy), and 3 when left
+   * out. N retries are made after the first N waits of the policy (5 seconds,
+   * then 30, then 120), so 2 waits 5 seconds and then 30. It also caps the
+   * retries made after a request timeout, which are made with no wait.
+   *
+   * This counts the library's own retries. The provider SDK's own
+   * `maxRetries` stays 0 on every client this library builds.
+   *
+   * Any other value is refused with a `RangeError` naming the option, before
+   * anything is sent. Acted on by `@verevoir/llm/anthropic`, `/vertex`,
+   * `/openai`, `/deepseek`, `/samba`, `/mistral` and `/vertex-openai` on
+   * `chat`, `chatWithTools` and every call `chatWithToolLoop` makes.
+   * `@verevoir/llm/google` has a retry loop of its own: it accepts the option
+   * and ignores it. `/claude-cli` makes no retries and ignores it.
+   */
+  maxRetries?: number;
   /** Optional hook invoked after a successful call with token usage. */
   onUsage?: (usage: TokenUsage) => Promise<void>;
   /**

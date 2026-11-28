@@ -6,6 +6,7 @@ import {
   anthropicStream as mockStream,
   anthropicCtor as mockClientCtor,
   messageStream,
+  failingStream,
 } from '../test-support/anthropic-sdk.js';
 import { chatWithToolLoop } from './index.js';
 import { setModelSpanSink, type ModelSpan } from '../index.js';
@@ -120,6 +121,60 @@ describe('chatWithToolLoop', () => {
       cache_creation_input_tokens: 0,
       cache_read_input_tokens: 0,
     });
+
+  describe('maxRetries', () => {
+    const noopTool = {
+      name: 'noop',
+      description: 'noop',
+      input_schema: { type: 'object' as const, properties: {} },
+    };
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('the final call after maxIterations is retried at most maxRetries times', async () => {
+      vi.useFakeTimers();
+      mockStream
+        .mockReturnValueOnce(toolUseNoop('u1'))
+        .mockReturnValue(failingStream(Object.assign(new Error('refused'), { status: 429 })));
+      const retries: Array<[number, number, number]> = [];
+
+      const pending = chatWithToolLoop({
+        systemPrompt: 's',
+        turns: [{ role: 'user', content: 'go' }],
+        apiKey: 'sk-test',
+        tools: [noopTool],
+        executor: async () => 'ok',
+        maxIterations: 1,
+        maxRetries: 1,
+        onRetry: async (info) => {
+          retries.push([info.attempt, info.maxAttempts, info.delayMs]);
+        },
+      });
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(mockStream).toHaveBeenCalledTimes(3);
+      expect(retries).toEqual([[1, 1, 5000]]);
+      expect(result.text).toBe('');
+    });
+
+    it('refuses maxRetries -1 before the first request', async () => {
+      await expect(
+        chatWithToolLoop({
+          systemPrompt: 's',
+          turns: [{ role: 'user', content: 'go' }],
+          apiKey: 'sk-test',
+          tools: [noopTool],
+          executor: async () => 'ok',
+          maxRetries: -1,
+        })
+      ).rejects.toThrow(new RangeError('maxRetries must be a whole number from 0 to 3'));
+
+      expect(mockStream).not.toHaveBeenCalled();
+    });
+  });
 
   it('on cap-hit, makes a final no-tools call and returns its synthesised answer (not empty)', async () => {
     // 3 tool-calling iterations exhaust maxIterations; the 4th call is the

@@ -6,7 +6,9 @@ import {
   anthropicStream as mockStream,
   anthropicCtor as mockClientCtor,
   messageStream,
+  failingStream,
 } from '../test-support/anthropic-sdk.js';
+import { maxRetriesRows } from '../test-support/fetch-driver.js';
 import { chat, chatWithTools } from './index.js';
 import {
   classifyLlmError,
@@ -14,6 +16,42 @@ import {
   setModelSpanSink,
   type ModelSpan,
 } from '../index.js';
+
+describe('chat — maxRetries', () => {
+  beforeEach(() => {
+    mockStream.mockReset();
+    mockClientCtor.mockReset();
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  maxRetriesRows({
+    call: async (extra) =>
+      (await chat({ systemPrompt: 's', turns: [{ role: 'user', content: 'q' }], ...extra }))
+        .content,
+    key: { apiKey: 'sk-test' },
+    failEveryTime: (error) => mockStream.mockImplementation(() => failingStream(error)),
+    sent: () => mockStream.mock.calls.length,
+  });
+
+  it('chatWithTools refuses maxRetries 1.5 before sending', async () => {
+    await expect(
+      chatWithTools({
+        systemPrompt: 's',
+        turns: [{ role: 'user', content: 'q' }],
+        tools: [
+          { name: 'noop', description: 'noop', input_schema: { type: 'object', properties: {} } },
+        ],
+        apiKey: 'sk-test',
+        maxRetries: 1.5,
+      })
+    ).rejects.toThrow(new RangeError('maxRetries must be a whole number from 0 to 3'));
+
+    expect(mockStream).not.toHaveBeenCalled();
+  });
+});
 
 describe('chat — progress-only tool turn', () => {
   beforeEach(() => {

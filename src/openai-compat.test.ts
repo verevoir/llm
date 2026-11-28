@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { maxRetriesRows } from './test-support/fetch-driver.js';
 import { trace } from '@opentelemetry/api';
 import {
   BasicTracerProvider,
@@ -33,6 +34,43 @@ beforeAll(() => {
 });
 afterAll(async () => {
   await tracerProvider.shutdown();
+});
+
+describe('createOpenAICompatAdapter — maxRetries', () => {
+  const adapter = createOpenAICompatAdapter({
+    provider: 'retryco',
+    spanProvider: 'retryco-span',
+    baseURL: 'https://x/v1',
+    apiKeyEnv: 'RETRYCO_KEY',
+    catalog: [
+      {
+        provider: 'retryco',
+        family: 'big',
+        modelClass: 'reasoning',
+        currentId: 'retryco-big-1',
+        rates: [1, 2],
+        label: 'Big',
+        prefixes: ['retryco-big'],
+      },
+    ],
+  });
+
+  beforeEach(() => {
+    chatCreateMock.mockReset();
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  maxRetriesRows({
+    call: async (extra) =>
+      (await adapter.chat({ systemPrompt: 's', turns: [{ role: 'user', content: 'q' }], ...extra }))
+        .content,
+    key: { apiKey: 'k' },
+    failEveryTime: (error) => chatCreateMock.mockRejectedValue(error),
+    sent: () => chatCreateMock.mock.calls.length,
+  });
 });
 
 describe('createOpenAICompatAdapter', () => {

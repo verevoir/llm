@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { maxRetriesRows } from '../test-support/fetch-driver.js';
 
 // Mock the OpenAI SDK before importing the adapter. Each test sets
 // up the fake `responses.create` to return a controlled Response
@@ -19,6 +20,26 @@ const fakeResponse = (
   status = 'completed',
   usage: Record<string, unknown> = { input_tokens: 0, output_tokens: 0 }
 ) => response({ outputText, status, usage });
+
+describe('openai.chat — maxRetries', () => {
+  beforeEach(() => {
+    mockCreate.mockReset();
+    mockClientCtor.mockReset();
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  maxRetriesRows({
+    call: async (extra) =>
+      (await chat({ systemPrompt: 's', turns: [{ role: 'user', content: 'q' }], ...extra }))
+        .content,
+    key: { apiKey: 'sk-test' },
+    failEveryTime: (error) => mockCreate.mockRejectedValue(error),
+    sent: () => mockCreate.mock.calls.length,
+  });
+});
 
 describe('openai.chat — providerRequestId (#70 honesty fix)', () => {
   beforeEach(() => {

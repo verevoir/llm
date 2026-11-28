@@ -36,7 +36,7 @@ import {
   type Turn,
   EmptyResponseError,
 } from '../index.js';
-import { callWithRetries, throwIfAborted } from '../retry-policy.js';
+import { callWithRetries, throwIfAborted, validateMaxRetries } from '../retry-policy.js';
 import { anthropicStopKind } from './stop-kind.js';
 
 /**
@@ -141,7 +141,8 @@ async function modelCall(
       () => sendRequest(transport, resolved.client, makeRequest(prefixFor(resolved)), options),
       RETRY_LABEL,
       options.onRetry,
-      options.abortSignal
+      options.abortSignal,
+      options.maxRetries
     );
     return { ...result, route: resolved.route };
   };
@@ -703,6 +704,7 @@ export async function chat(
     throw new Error(`${scope}() requires at least one turn`);
   }
   throwIfTooManyCacheBreakpoints(options.turns, options.cache);
+  validateMaxRetries(options.maxRetries);
   throwIfAborted(options.abortSignal);
   const modelClass: ModelClass = options.modelClass ?? 'reasoning';
   // See ChatOptions.model's doc comment: an explicit id wins over the
@@ -833,6 +835,7 @@ export async function chatWithTools(
   if (options.tools.length === 0) {
     throw new Error(`${scope}() requires at least one tool`);
   }
+  validateMaxRetries(options.maxRetries);
   throwIfAborted(options.abortSignal);
   const modelClass: ModelClass = options.modelClass ?? 'reasoning';
   const modelId = options.model ?? models[modelClass];
@@ -898,6 +901,7 @@ export async function chatWithToolLoop(
   if (options.tools.length === 0) {
     throw new Error(`${scope}() requires at least one tool`);
   }
+  validateMaxRetries(options.maxRetries);
   const modelClass: ModelClass = options.modelClass ?? 'reasoning';
   const modelId = options.model ?? models[modelClass];
   const augmentedTools = options.onProgress

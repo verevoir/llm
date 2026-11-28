@@ -82,9 +82,29 @@ export const RETRY_BACKOFFS_MS: readonly number[] = [
  * SDK's, 10 minutes by default in both SDKs, or the `wholeRequestTimeoutMs` of
  * a whole Anthropic request) without an answer, so a wait adds nothing, and each
  * retry may spend as long again. The bound this gives every call is stated on
- * {@link callWithRetries}.
+ * {@link callWithRetries}. A call's `maxRetries` caps it further: a call never
+ * makes more timeout retries than it has retries.
  */
 export const TIMEOUT_RETRIES = 2;
+
+/**
+ * The retry count a call runs with: the caller's `maxRetries`, or
+ * `RETRY_BACKOFFS_MS.length` when it is `undefined`. Throws a `RangeError`
+ * when the value is not a whole number from 0 to that length. The message
+ * names the option and never includes the value.
+ */
+export function validateMaxRetries(value: unknown): number {
+  if (value === undefined) return RETRY_BACKOFFS_MS.length;
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > RETRY_BACKOFFS_MS.length
+  ) {
+    throw new RangeError(`maxRetries must be a whole number from 0 to ${RETRY_BACKOFFS_MS.length}`);
+  }
+  return value;
+}
 
 const TIMEOUT_CLASS = 'APIConnectionTimeoutError';
 
@@ -214,33 +234,36 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 
 /**
  * Make `call`, and make it again while it fails, by four rules that each hold
- * for every call:
+ * for every call. N is the call's `maxRetries`: a whole number from 0 to
+ * `RETRY_BACKOFFS_MS.length`, that length when not given (see
+ * {@link validateMaxRetries}).
  *
- * 1. A call makes at most `1 + RETRY_BACKOFFS_MS.length` requests, whatever
- *    the failures.
+ * 1. A call makes at most `1 + N` requests, whatever the failures.
  * 2. A failure {@link retriableReason} retries that is not a request timeout
  *    is retried after the next unused wait of {@link RETRY_BACKOFFS_MS}, in
- *    order.
+ *    order, so the waits used are the first N at most.
  * 3. A request timeout is retried at once, and at most
- *    {@link TIMEOUT_RETRIES} of a call's retries follow a timeout.
+ *    `min(TIMEOUT_RETRIES, N)` of a call's retries follow a timeout.
  * 4. Nothing else is retried, and an abort ends a wait and stops retrying
  *    (below).
  *
- * **The bounds, for every call**, whatever mix of failures it meets:
+ * **The bounds, for every call**, whatever mix of failures it meets (the
+ * figures in brackets are for N left out):
  *
- * - at most `1 + RETRY_BACKOFFS_MS.length` requests (4), by rule 1;
- * - at most the sum of {@link RETRY_BACKOFFS_MS} of waiting (155 seconds):
- *   by rule 2 each wait is used once at most, and by rule 3 a timeout adds
- *   none;
- * - at most `1 + TIMEOUT_RETRIES` request timeouts (3): a timeout that is not
- *   retried is the call's last request, and rule 3 retries that many.
+ * - at most `1 + N` requests (4), by rule 1;
+ * - at most the sum of the first N waits of {@link RETRY_BACKOFFS_MS} of
+ *   waiting (155 seconds): by rule 2 each wait is used once at most, and by
+ *   rule 3 a timeout adds none;
+ * - at most `1 + min(TIMEOUT_RETRIES, N)` request timeouts (3): a timeout that
+ *   is not retried is the call's last request, and rule 3 retries that many.
  *
  * Each is reached: the first two by a call that fails every time with a
  * status or a connection failure, the third by a call that is never
- * answered, which is therefore given up after `1 + TIMEOUT_RETRIES` requests.
+ * answered, which is therefore given up after `1 + min(TIMEOUT_RETRIES, N)`
+ * requests.
  *
  * `onRetry` is told once before each retry: `attempt` counts the call's
- * retries from 1, `maxAttempts` is `RETRY_BACKOFFS_MS.length`, and `delayMs`
+ * retries from 1, `maxAttempts` is N, and `delayMs`
  * is the wait, 0 after a timeout. What it throws is logged and does not stop
  * the retry. The last error is thrown.
  *
@@ -256,9 +279,11 @@ export async function callWithRetries<T>(
   call: () => Promise<T>,
   label: string,
   onRetry?: (info: ChatRetryInfo) => Promise<void>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxRetries: number = RETRY_BACKOFFS_MS.length
 ): Promise<T> {
-  const maxAttempts = RETRY_BACKOFFS_MS.length;
+  const maxAttempts = validateMaxRetries(maxRetries);
+  const timeoutCap = Math.min(TIMEOUT_RETRIES, maxAttempts);
   let timeoutRetries = 0;
   for (let retries = 0; ; retries++) {
     throwIfAborted(signal);
@@ -268,7 +293,7 @@ export async function callWithRetries<T>(
       const reason = retriableReason(err, label);
       if (!reason || retries === maxAttempts) throw err;
       const timedOut = classNameOf(err as object) === TIMEOUT_CLASS;
-      if (timedOut && timeoutRetries === TIMEOUT_RETRIES) throw err;
+      if (timedOut && timeoutRetries === timeoutCap) throw err;
       throwIfAborted(signal);
       // The retries that did not follow a timeout have each used one wait.
       const delayMs = timedOut ? 0 : RETRY_BACKOFFS_MS[retries - timeoutRetries];

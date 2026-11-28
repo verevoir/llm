@@ -68,6 +68,51 @@ beforeEach(() => {
 });
 afterEach(() => setModelSpanSink(null));
 
+describe('openai-compat tool calling — maxRetries', () => {
+  const refused = () => Object.assign(new Error('refused'), { status: 429 });
+  const base = {
+    systemPrompt: 's',
+    turns: [{ role: 'user' as const, content: 'go' }],
+    tools: [TOOL],
+    apiKey: 'k',
+  };
+
+  it('chatWithTools with maxRetries 0 sends a refused request once', async () => {
+    createMock.mockRejectedValue(refused());
+    const onRetry = vi.fn(async () => {});
+
+    await expect(a.chatWithTools({ ...base, maxRetries: 0, onRetry })).rejects.toMatchObject({
+      status: 429,
+    });
+
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('chatWithToolLoop with maxRetries 0 sends a refused request once', async () => {
+    createMock.mockRejectedValue(refused());
+    const onRetry = vi.fn(async () => {});
+
+    await expect(
+      a.chatWithToolLoop({ ...base, executor: async () => 'x', maxRetries: 0, onRetry })
+    ).rejects.toMatchObject({ status: 429 });
+
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('chatWithTools and chatWithToolLoop refuse maxRetries 4 before sending', async () => {
+    await expect(a.chatWithTools({ ...base, maxRetries: 4 })).rejects.toThrow(
+      new RangeError('maxRetries must be a whole number from 0 to 3')
+    );
+    await expect(
+      a.chatWithToolLoop({ ...base, executor: async () => 'x', maxRetries: 4 })
+    ).rejects.toThrow(new RangeError('maxRetries must be a whole number from 0 to 3'));
+
+    expect(createMock).not.toHaveBeenCalled();
+  });
+});
+
 describe('openai-compat tool calling', () => {
   it('chatWithTools surfaces the model tool calls (single-shot, parsed args)', async () => {
     createMock.mockResolvedValueOnce(toolCallCompletion('record', '{"x":1}'));

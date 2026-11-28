@@ -275,8 +275,11 @@ by one policy, the library's own: `@verevoir/llm/anthropic` and `/vertex`
 clients (`maxRetries: 0`), so a failed request is retried in one place only, and
 the policy retries everything either SDK's own rule retries. The two that remain
 stand apart: `/google` has retries of its own (three, on the same waits, for a
-429, 500, 503 or a transient gRPC error, with no abort during a wait), and
-`/claude-cli` makes none.
+429, 500, 503 or a transient gRPC error, with no abort during a wait, and
+ignoring `maxRetries`), and `/claude-cli` makes none (and ignores `maxRetries`).
+
+The table and the figures of the four rules are for a call that leaves
+`maxRetries` out; what a call that gives it is held to is under **The bounds**.
 
 | A request that fails with                                                  | Is sent       |
 | -------------------------------------------------------------------------- | ------------- |
@@ -306,15 +309,30 @@ each request of the loop separately):
    `wholeRequestTimeoutMs`.
 4. **Nothing else** is retried, and an abort ends a wait and stops retrying.
 
-- **The bounds.** From the rules, every call, whatever mix of failures it meets,
-  makes at most 4 requests, waits at most 155 seconds in all (2 minutes 35
-  seconds), and meets at most 3 request timeouts. Each is reached. A request
-  that fails every time with a status or a connection failure is given up after
-  4 requests and 155 seconds of waiting, plus the time the requests themselves
-  take. A request that is never answered is given up after 3 requests and 30
-  minutes, with no waiting between them.
+- **`maxRetries`** (`ChatOptions.maxRetries`) lets a call ask for fewer retries:
+  a whole number from 0 to 3, and 3 when left out, the whole list of waits.
+  N retries are made after the first N waits (`maxRetries: 2`
+  waits 5 seconds, then 30), and the retries after a request timeout are capped
+  by it too. Any other value (below 0, above 3, not a whole number, `NaN`) is
+  refused with a `RangeError` naming the option, before anything is sent. It
+  counts the library's retries: the provider SDK's own `maxRetries` stays 0.
+  It is honoured by `/anthropic`, `/vertex`, `/openai`, `/deepseek`, `/samba`,
+  `/mistral` and `/vertex-openai`, on `chat`, `chatWithTools` and every
+  request of `chatWithToolLoop`, its final call included. `/google` and
+  `/claude-cli` accept it and ignore it.
+- **The bounds.** From the rules, a call that leaves `maxRetries` out, whatever
+  mix of failures it meets, makes at most 4 requests, waits at most 155 seconds
+  in all (2 minutes 35 seconds), and meets at most 3 request timeouts. Each is
+  reached. Its request that fails every time with a status or a connection
+  failure is given up after 4 requests and 155 seconds of waiting, plus the time
+  the requests themselves take; one that is never answered is given up after 3
+  requests and 30 minutes, with no waiting between them. A call that gives
+  `maxRetries` N makes at most 1 + N requests, waits in all at most the first N
+  waits of the list, and meets at most 1 + min(2, N) request timeouts, so its
+  request that is never answered is given up after that many requests.
 - **`onRetry`** is called once before each retry, with `attempt` counting from
-  1, `maxAttempts` (the most retries a call makes: 3), `delayMs` (the wait; 0
+  1, `maxAttempts` (the most retries a call makes: 3), or the call's `maxRetries`
+  when it gives one, `delayMs` (the wait; 0
   after a request timeout) and a `reason`. Every request
   after the first is preceded by one `onRetry` call.
 - **An abort.** Once `abortSignal` is aborted no request is started. Aborted

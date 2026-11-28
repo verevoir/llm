@@ -14,7 +14,7 @@
 import OpenAI from 'openai';
 import { fireUsageHook } from '../audit-hook.js';
 import { GEN_AI_PROVIDER_OPENAI, withGenAISpan } from '../otel.js';
-import { callWithRetries, throwIfAborted } from '../retry-policy.js';
+import { callWithRetries, throwIfAborted, validateMaxRetries } from '../retry-policy.js';
 import {
   type ChatOptions,
   type ChatReply,
@@ -234,7 +234,9 @@ function shapeUsage(
  * Single-shot text generation via the OpenAI Responses API. Same
  * surface as the Anthropic + Google adapters' `chat()`: pass turns
  * + systemPrompt, get `{ content, usage, stopReason }` back. Retry
- * on transient errors with caller-visible narration via `onRetry`.
+ * on transient errors with caller-visible narration via `onRetry`, at most
+ * `options.maxRetries` times (3 when left out; any other value than a whole
+ * number from 0 to 3 is refused before a request).
  *
  * Not yet supported in this adapter (planned follow-up): live progress
  * narration via `onProgress`, tool calling. Aligns with the staged
@@ -244,6 +246,7 @@ export async function chat(options: ChatOptions): Promise<ChatReply> {
   if (options.turns.length === 0) {
     throw new Error('openai.chat() requires at least one turn');
   }
+  validateMaxRetries(options.maxRetries);
   throwIfAborted(options.abortSignal);
   const modelClass: ModelClass = options.modelClass ?? 'reasoning';
   const client = getClient(options.apiKey ?? null);
@@ -253,7 +256,8 @@ export async function chat(options: ChatOptions): Promise<ChatReply> {
     () => callResponsesCreate(client, modelId, options.systemPrompt, options.turns),
     'OpenAI',
     options.onRetry,
-    options.abortSignal
+    options.abortSignal,
+    options.maxRetries
   );
 
   if (raw.status && raw.status !== 'completed') {

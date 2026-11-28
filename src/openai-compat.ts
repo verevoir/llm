@@ -21,11 +21,14 @@ import OpenAI from 'openai';
 import { fireUsageHook } from './audit-hook.js';
 import { withGenAISpan, type GenAISpanOutcome } from './otel.js';
 import { collapseContentToText } from './index.js';
-import { callWithRetries as callWithPolicy, throwIfAborted } from './retry-policy.js';
+import {
+  callWithRetries as callWithPolicy,
+  throwIfAborted,
+  validateMaxRetries,
+} from './retry-policy.js';
 import {
   type ChatOptions,
   type ChatReply,
-  type ChatRetryInfo,
   type ChatWithToolLoopOptions,
   type ChatWithToolLoopResult,
   type ChatWithToolsOptions,
@@ -308,12 +311,13 @@ export function createOpenAICompatCalls(config: OpenAICompatCallsConfig): OpenAI
   }
 
   /** The shared policy, with this provider's name in the reasons it gives.
-   * `signal` is required, so that no call site can leave the caller's out. */
+   * `options` is required whole, so that no call site can leave out the
+   * caller's `onRetry`, `abortSignal` or `maxRetries`. */
   const callWithRetries = <T>(
     call: () => Promise<T>,
-    onRetry: ((info: ChatRetryInfo) => Promise<void>) | undefined,
-    signal: AbortSignal | undefined
-  ): Promise<T> => callWithPolicy(call, provider, onRetry, signal);
+    options: Pick<ChatOptions, 'onRetry' | 'abortSignal' | 'maxRetries'>
+  ): Promise<T> =>
+    callWithPolicy(call, provider, options.onRetry, options.abortSignal, options.maxRetries);
 
   /** `modelId` is the id that was sent: the caller's `model` when given,
    * otherwise the catalogue's id for the class. `direction` stays the class. */
@@ -342,6 +346,7 @@ export function createOpenAICompatCalls(config: OpenAICompatCallsConfig): OpenAI
     if (options.turns.length === 0) {
       throw new Error(`${provider}.chat() requires at least one turn`);
     }
+    validateMaxRetries(options.maxRetries);
     throwIfAborted(options.abortSignal);
     const modelClass: ModelClass = options.modelClass ?? 'reasoning';
     const client = getClient(options.apiKey ?? null);
@@ -349,8 +354,7 @@ export function createOpenAICompatCalls(config: OpenAICompatCallsConfig): OpenAI
 
     const raw = await callWithRetries(
       () => callChatCompletionsCreate(client, modelId, options.systemPrompt, options.turns),
-      options.onRetry,
-      options.abortSignal
+      options
     );
 
     if (raw.finishReason && raw.finishReason !== 'stop') {
@@ -463,6 +467,7 @@ export function createOpenAICompatCalls(config: OpenAICompatCallsConfig): OpenAI
       throw new Error(`${provider}.chatWithTools() requires at least one turn`);
     if (options.tools.length === 0)
       throw new Error(`${provider}.chatWithTools() requires at least one tool`);
+    validateMaxRetries(options.maxRetries);
     throwIfAborted(options.abortSignal);
     const modelClass: ModelClass = options.modelClass ?? 'reasoning';
     const client = getClient(options.apiKey ?? null);
@@ -472,8 +477,7 @@ export function createOpenAICompatCalls(config: OpenAICompatCallsConfig): OpenAI
     const r = await callWithRetries(
       () =>
         createWithTools(client, modelId, baseMessages(options.systemPrompt, options.turns), tools),
-      options.onRetry,
-      options.abortSignal
+      options
     );
     const usage = shapeUsage(r.raw, modelClass, modelId);
     await fireUsageHook(options.onUsage, usage, `${provider}.chatWithTools`);
@@ -496,6 +500,7 @@ export function createOpenAICompatCalls(config: OpenAICompatCallsConfig): OpenAI
       throw new Error(`${provider}.chatWithToolLoop() requires at least one turn`);
     if (options.tools.length === 0)
       throw new Error(`${provider}.chatWithToolLoop() requires at least one tool`);
+    validateMaxRetries(options.maxRetries);
     const modelClass: ModelClass = options.modelClass ?? 'reasoning';
     const client = getClient(options.apiKey ?? null);
     const modelId = modelFor(options.model, modelClass);
@@ -522,8 +527,7 @@ export function createOpenAICompatCalls(config: OpenAICompatCallsConfig): OpenAI
       throwIfAborted(options.abortSignal);
       const r = await callWithRetries(
         () => createWithTools(client, modelId, messages, tools),
-        options.onRetry,
-        options.abortSignal
+        options
       );
       aggregate.inputTokens += r.raw.inputTokens;
       aggregate.outputTokens += r.raw.outputTokens;
@@ -585,8 +589,7 @@ export function createOpenAICompatCalls(config: OpenAICompatCallsConfig): OpenAI
     try {
       const fin = await callWithRetries(
         () => createWithTools(client, modelId, messages, toOpenAITools([])),
-        options.onRetry,
-        options.abortSignal
+        options
       );
       aggregate.inputTokens += fin.raw.inputTokens;
       aggregate.outputTokens += fin.raw.outputTokens;
