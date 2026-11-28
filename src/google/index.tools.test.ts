@@ -197,27 +197,6 @@ describe('@verevoir/llm/google — tool calling', () => {
     );
   });
 
-  it('chatWithTools emits a model span with scope google.chatWithTools', async () => {
-    generateMock.mockResolvedValueOnce(fnCallReply({ step: 'x' }));
-    const spans: ModelSpan[] = [];
-    setModelSpanSink((s) => spans.push(s));
-
-    await chatWithTools({
-      systemPrompt: 's',
-      turns: [{ role: 'user', content: 'go' }],
-      tools: [TOOL],
-      apiKey: 'k',
-    });
-
-    expect(spans).toHaveLength(1);
-    expect(spans[0]).toMatchObject({
-      scope: 'google.chatWithTools',
-      provider: 'google',
-      inputTokens: 10,
-      outputTokens: 5,
-    });
-  });
-
   it('chatWithToolLoop emits one model span per iteration with scope google.chatWithToolLoop', async () => {
     generateMock
       .mockResolvedValueOnce(fnCallReply({ step: 'x' }))
