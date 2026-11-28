@@ -4,9 +4,10 @@
  *   vi.mock('@anthropic-ai/sdk', () => import('../test-support/anthropic-sdk.js'));
  *
  * The fake client records its constructor options in `anthropicCtor` and
- * answers `messages.stream` with `anthropicStream`, a `vi.fn` each test
- * scripts. Vitest gives each test file its own copy of this module, so one
- * file's script never reaches another's.
+ * answers `messages.stream` with `anthropicStream` and `messages.create` with
+ * `anthropicCreate`, each a `vi.fn` each test scripts. Its `DEFAULT_TIMEOUT`
+ * is the real SDK's. Vitest gives each test file its own copy of this module,
+ * so one file's script never reaches another's.
  *
  * The build leaves this directory out (`tsconfig.build.json`), so nothing here
  * is published.
@@ -14,11 +15,18 @@
 
 import { vi } from 'vitest';
 
+/** The real SDK's `DEFAULT_TIMEOUT`, read past the module mock. */
+export const REAL_SDK_DEFAULT_TIMEOUT: number = (
+  await vi.importActual<typeof import('@anthropic-ai/sdk')>('@anthropic-ai/sdk')
+).default.DEFAULT_TIMEOUT;
+
 export const anthropicStream = vi.fn();
+export const anthropicCreate = vi.fn();
 export const anthropicCtor = vi.fn();
 
 export default class Anthropic {
-  messages = { stream: anthropicStream };
+  static DEFAULT_TIMEOUT = REAL_SDK_DEFAULT_TIMEOUT;
+  messages = { stream: anthropicStream, create: anthropicCreate };
   constructor(opts: unknown) {
     anthropicCtor(opts);
   }
@@ -53,15 +61,25 @@ export function failingStream(error: unknown) {
 }
 
 /**
- * A stream whose final message holds `blocks`, `stopReason` and `usage`.
- * `meta` adds top-level fields such as `id` and `model`; without it the
- * message has neither.
+ * A message that holds `blocks`, `stopReason` and `usage`, as `messages.create`
+ * resolves with it and a stream's `finalMessage` does. `meta` adds top-level
+ * fields such as `id` and `model`; without it the message has neither.
  */
+export function messageOf(
+  blocks: AnthropicBlock[],
+  stopReason: string | undefined,
+  usage: object = ANTHROPIC_ZERO_USAGE,
+  meta: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return { ...meta, content: blocks, stop_reason: stopReason, usage };
+}
+
+/** A stream whose final message is {@link messageOf} the same arguments. */
 export function messageStream(
   blocks: AnthropicBlock[],
   stopReason: string | undefined,
   usage: object = ANTHROPIC_ZERO_USAGE,
   meta: Record<string, unknown> = {}
 ) {
-  return streamOf({ ...meta, content: blocks, stop_reason: stopReason, usage });
+  return streamOf(messageOf(blocks, stopReason, usage, meta));
 }

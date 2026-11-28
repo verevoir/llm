@@ -62,6 +62,34 @@ know included: Anthropic's `pause_turn`, for instance, and every other
 item on a `completed` response is `'finished'`. On `/claude-cli` a result that names no stop reason has `stopReason` `'end_turn'`, which that adapter gives when none is named, and `stopKind` `'other'`. An `EmptyResponseError` carries
 the same `stopReason` and `stopKind` as the reply that had no text.
 
+### A reply sent whole, not streamed
+
+`stream: false` asks for the reply as one whole response instead of a stream,
+for a proxy or transport that does not carry server-sent events. The default,
+`true`, streams.
+
+- **Where.** `@verevoir/llm/anthropic` and `/vertex` act on it, on `chat`,
+  `chatWithTools` and every call `chatWithToolLoop` makes. `/claude-cli`
+  accepts and ignores it, as it does `maxTokens`; so does every other adapter.
+- **The same reply.** The response is read exactly as a stream's final message
+  is: the same text, tool calls, `stopReason`, `stopKind` and usage, the
+  five-minute / one-hour cache-write split included, and the same span.
+- **The timeout.** The Anthropic SDK refuses an unstreamed request whose
+  `max_tokens` it expects to take longer than its default request timeout,
+  unless the call gives a timeout of its own. Each whole request is given one:
+  the SDK's expected time for the `max_tokens` sent, an hour per 128,000
+  tokens, computed as the SDK computes it, and never less than the SDK's
+  default request timeout (`DEFAULT_TIMEOUT`, read from the SDK).
+- **Retries and abort.** A whole request is retried by the policy below exactly
+  as a stream is, and `abortSignal` acts on it as on a stream. A whole request
+  that times out is sent again as a timed-out stream is: at once, and at most
+  `TIMEOUT_RETRIES` times (`src/retry-policy.ts`). One that is never answered
+  is therefore given up after `1 + TIMEOUT_RETRIES` requests, so after up to
+  `1 + TIMEOUT_RETRIES` times its timeout.
+- **`onProgress`** needs the stream to report live. With `stream: false` it is
+  called once the reply has arrived, once for each `report_progress` call the
+  reply holds.
+
 ## Why subpaths
 
 The core export (`@verevoir/llm`) carries provider-agnostic types — `TokenUsage`,
@@ -284,7 +312,8 @@ each request of the loop separately):
 - **`x-should-retry`** is read as both SDKs read it: `true` and `false` decide,
   whatever the status; any other value is ignored.
 - **Anthropic and Vertex AI: a streamed answer that fails part-way.** Every
-  request `/anthropic` and `/vertex` make is streamed. A stream can open with a
+  request `/anthropic` and `/vertex` make is streamed, unless the call gives
+  `stream: false` (see "A reply sent whole, not streamed"). A stream can open with a
   200 and then report an error event, which has no status: it is retried when
   its type is `overloaded_error`, `rate_limit_error`, `api_error` or
   `timeout_error`, the types `classifyLlmError` calls `retryable`, and sent once
@@ -429,10 +458,10 @@ retries, `image` / `document` content blocks included. What differs:
 - **Another address, and a fixed token.** Two more environment variables, also
   read on each call:
 
-  | Variable                        | What it does                                                                                                                                                                                                                                                                                                                                                 |
-  | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-  | `ANTHROPIC_VERTEX_BASE_URL`     | The address requests go to — a gateway, a proxy, a local stand-in — version segment included, as in the default `https://<region>-aiplatform.googleapis.com/v1`. The Vertex SDK adds `/projects/<project>/locations/<region>/publishers/anthropic/models/<model>:streamRawPredict` after it. Like the other base-address overrides, its form is not checked. |
-  | `ANTHROPIC_VERTEX_ACCESS_TOKEN` | A fixed access token. Every request carries `Authorization: Bearer <token>`, and no Google Cloud credential is looked for. The token appears in no error the library throws and no span.                                                                                                                                                                     |
+  | Variable                        | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+  | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `ANTHROPIC_VERTEX_BASE_URL`     | The address requests go to — a gateway, a proxy, a local stand-in — version segment included, as in the default `https://<region>-aiplatform.googleapis.com/v1`. The Vertex SDK adds `/projects/<project>/locations/<region>/publishers/anthropic/models/<model>:streamRawPredict` after it, or `:rawPredict` for a request sent whole (its `const specifier = stream ? 'streamRawPredict' : 'rawPredict';`). Like the other base-address overrides, its form is not checked. |
+  | `ANTHROPIC_VERTEX_ACCESS_TOKEN` | A fixed access token. Every request carries `Authorization: Bearer <token>`, and no Google Cloud credential is looked for. The token appears in no error the library throws and no span.                                                                                                                                                                                                                                                                                      |
 
   Project and region are required with either, as both are in the path; a
   stand-in takes any plain value. `route` is `'google-cloud'`. With neither

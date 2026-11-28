@@ -15,7 +15,7 @@
 
 import type Anthropic from '@anthropic-ai/sdk';
 import { fireUsageHook } from '../audit-hook.js';
-import { spanInputTokensWithCache, withGenAISpan } from '../otel.js';
+import { type GenAISpanOutcome, spanInputTokensWithCache, withGenAISpan } from '../otel.js';
 import { CATALOG } from './catalog.js';
 import {
   type ChatOptions,
@@ -51,7 +51,7 @@ export const models: Readonly<Record<ModelClass, string>> = Object.fromEntries(
 // ────────────────────────────────────────────────────────────────────
 
 /** The part of an SDK client this implementation drives. */
-export type MessagesClient = { messages: Pick<Anthropic['messages'], 'stream'> };
+export type MessagesClient = { messages: Pick<Anthropic['messages'], 'stream' | 'create'> };
 
 /** A text block in a request's `system` array. */
 export type SystemTextBlock = { type: 'text'; text: string };
@@ -70,6 +70,10 @@ export interface AnthropicTransport {
   /** The model span's `gen_ai.provider.name`: a `GEN_AI_PROVIDER_*` value
    * from `../otel.js`. */
   spanProvider: string;
+  /** The SDK's default request timeout in milliseconds: `DEFAULT_TIMEOUT` of
+   * the class the route's client is built from. A whole request's timeout is
+   * never less (see {@link wholeRequestTimeoutMs}). */
+  sdkDefaultTimeoutMs: number;
   /** The client for a call. Throws a plain error when the route is not
    * configured — before any request is built or sent. */
   resolveClient(perCallApiKey: string | null): ResolvedClient;
@@ -95,13 +99,14 @@ export interface AnthropicTransport {
 const RETRY_LABEL = 'Anthropic';
 
 /**
- * Run a streamed model call on the transport's client, under the library's one
- * retry policy (`../retry-policy.ts`): the clients are built with the SDK's own
- * retries off, and nothing here retries or waits besides. `signal` is the
- * caller's `AbortSignal`, handed to the policy so that an abort ends a wait and
- * no further request is made. A request is one whole stream, and its result is
- * read only from a stream that completed ({@link callStreamed}), so a stream
- * that fails part-way contributes nothing to the answer of the retry.
+ * Run one model call on the transport's client, under the library's one retry
+ * policy (`../retry-policy.ts`): the clients are built with the SDK's own
+ * retries off, and nothing here retries or waits besides. `options.abortSignal`
+ * is handed to the policy so that an abort ends a wait and no further request
+ * is made. A request is one whole stream, or one whole response when
+ * `options.stream` is `false`, and its result is read only from a request that
+ * completed ({@link sendRequest}), so a request that fails part-way contributes
+ * nothing to the answer of the retry.
  *
  * When the call fails for good, a transport that has a second credential to
  * move to ({@link AnthropicTransport.switchCredentialAfter} — the direct
@@ -112,36 +117,28 @@ const RETRY_LABEL = 'Anthropic';
  * so the second request is correctly shaped — not the first one replayed
  * against another credential.
  */
-async function streamedCall(
+async function modelCall(
   transport: AnthropicTransport,
-  perCallApiKey: string | null,
-  makeRequest: (systemPrefix: readonly SystemTextBlock[]) => Record<string, unknown>,
-  onProgress?: (info: ProgressInfo) => Promise<void>,
-  onRetry?: (info: ChatRetryInfo) => Promise<void>,
-  signal?: AbortSignal
-): Promise<StreamedResult & { route: CredentialRoute }> {
-  const { spanProvider } = transport;
+  options: ChatOptions,
+  makeRequest: (systemPrefix: readonly SystemTextBlock[]) => Record<string, unknown>
+): Promise<CallResult & { route: CredentialRoute }> {
+  const perCallApiKey = options.apiKey ?? null;
   const prefixFor = (resolved: ResolvedClient) => transport.systemPrefix?.(resolved) ?? [];
+  const attempt = async (resolved: ResolvedClient) => {
+    const result = await callWithRetries(
+      () => sendRequest(transport, resolved.client, makeRequest(prefixFor(resolved)), options),
+      RETRY_LABEL,
+      options.onRetry,
+      options.abortSignal
+    );
+    return { ...result, route: resolved.route };
+  };
   const first = transport.resolveClient(perCallApiKey);
   try {
-    const result = await callWithRetries(
-      () => callStreamed(spanProvider, first.client, makeRequest(prefixFor(first)), onProgress),
-      RETRY_LABEL,
-      onRetry,
-      signal
-    );
-    return { ...result, route: first.route };
+    return await attempt(first);
   } catch (err) {
     if (!transport.switchCredentialAfter?.(first, perCallApiKey, err)) throw err;
-    const fallback = transport.resolveClient(perCallApiKey);
-    const result = await callWithRetries(
-      () =>
-        callStreamed(spanProvider, fallback.client, makeRequest(prefixFor(fallback)), onProgress),
-      RETRY_LABEL,
-      onRetry,
-      signal
-    );
-    return { ...result, route: fallback.route };
+    return attempt(transport.resolveClient(perCallApiKey));
   }
 }
 
@@ -305,7 +302,7 @@ function buildRequest({
   return base;
 }
 
-interface StreamedResult {
+interface CallResult {
   text: string;
   toolUses: ToolUse[];
   /** report_progress tool calls in this turn (kept separate from
@@ -340,117 +337,169 @@ interface CacheCreationBreakdown {
   ephemeral_1h_input_tokens?: number;
 }
 
-async function callStreamed(
-  spanProvider: string,
+/**
+ * The timeout given with a whole request (`ChatOptions.stream: false`): the
+ * SDK's expected time for the `max_tokens` sent, never less than
+ * `sdkDefaultTimeoutMs`. The SDK exports no function that returns the expected
+ * time (its `calculateNonstreamingTimeout` returns the default or throws), so
+ * it is computed as that function in the SDK's `src/client.ts` computes it:
+ *
+ *     const maxTime = 60 * 60 * 1000; // 60 minutes
+ *     const defaultTime = 60 * 10 * 1000; // 10 minutes
+ *
+ *     const expectedTime = (maxTime * maxTokens) / 128000;
+ *     if (expectedTime > defaultTime || (maxNonstreamingTokens != null && maxTokens > maxNonstreamingTokens)) {
+ *       throw new Errors.AnthropicError(
+ *         'Streaming is required for operations that may take longer than 10 minutes. ...
+ *
+ * `messages.create` in the SDK's `src/resources/messages/messages.ts` makes
+ * that computation, and so that refusal, only when the call gives no timeout:
+ *
+ *     let timeout = options?.timeout ?? ((this._client as any)._options.timeout as number | null);
+ *     if (!body.stream && timeout == null) {
+ *       const maxNonstreamingTokens = MODEL_NONSTREAMING_TOKENS[body.model] ?? undefined;
+ *       timeout = this._client.calculateNonstreamingTimeout(body.max_tokens, maxNonstreamingTokens);
+ */
+export function wholeRequestTimeoutMs(maxTokens: number, sdkDefaultTimeoutMs: number): number {
+  const maxTime = 60 * 60 * 1000;
+  const expectedTime = (maxTime * maxTokens) / 128000;
+  return Math.max(expectedTime, sdkDefaultTimeoutMs);
+}
+
+/** Hand `block` to `onProgress` when it is a `report_progress` call, without
+ * waiting on the callback; what the callback throws is logged. */
+function reportProgress(
+  onProgress: (info: ProgressInfo) => Promise<void>,
+  block: { type: string; name?: string; input?: unknown }
+): void {
+  if (block.type !== 'tool_use' || block.name !== 'report_progress') return;
+  const input = (block.input ?? {}) as { percent?: number; message?: string };
+  const info: ProgressInfo = {
+    percent: typeof input.percent === 'number' ? input.percent : 50,
+    message: typeof input.message === 'string' ? input.message : '…',
+  };
+  void (async () => {
+    try {
+      await onProgress(info);
+    } catch (err) {
+      console.warn('sendRequest: onProgress callback threw', err);
+    }
+  })();
+}
+
+/**
+ * Send one request inside the model span, and read its reply with
+ * {@link readMessage}. Streamed by default; with `options.stream === false`
+ * sent by `messages.create` as one whole response, with the timeout of
+ * {@link wholeRequestTimeoutMs}. On a stream `onProgress` is told of each
+ * `report_progress` call as it completes; on a whole response, of each one the
+ * response holds, once it has arrived.
+ */
+async function sendRequest(
+  transport: AnthropicTransport,
   client: MessagesClient,
   request: Record<string, unknown>,
-  onProgress?: (info: ProgressInfo) => Promise<void>
-): Promise<StreamedResult> {
+  options: Pick<ChatOptions, 'onProgress' | 'stream'>
+): Promise<CallResult> {
+  const { onProgress } = options;
   const requestModel = typeof request.model === 'string' ? request.model : 'unknown';
-  return withGenAISpan({ provider: spanProvider, requestModel }, async () => {
+  return withGenAISpan({ provider: transport.spanProvider, requestModel }, async () => {
+    if (options.stream === false) {
+      const timeout = wholeRequestTimeoutMs(
+        request.max_tokens as number,
+        transport.sdkDefaultTimeoutMs
+      );
+      const message = await client.messages.create(
+        request as unknown as Anthropic.MessageCreateParamsNonStreaming,
+        { timeout }
+      );
+      if (onProgress) for (const block of message.content) reportProgress(onProgress, block);
+      return readMessage(message);
+    }
     // The cast goes through `unknown` because the SDK's MessageStreamParams
     // is a structural shape we can't match without pinning to its full
     // generic. `buildRequest` is the source of truth for valid payloads.
     const stream = client.messages.stream(
       request as unknown as Parameters<typeof client.messages.stream>[0]
     );
+    if (onProgress) stream.on('contentBlock', (block) => reportProgress(onProgress, block));
+    return readMessage(await stream.finalMessage());
+  });
+}
 
-    if (onProgress) {
-      stream.on('contentBlock', (block) => {
-        if (block.type !== 'tool_use' || block.name !== 'report_progress') {
-          return;
-        }
-        const input = block.input as { percent?: number; message?: string };
-        const info: ProgressInfo = {
-          percent: typeof input.percent === 'number' ? input.percent : 50,
-          message: typeof input.message === 'string' ? input.message : '…',
-        };
-        void (async () => {
-          try {
-            await onProgress(info);
-          } catch (err) {
-            console.warn('callStreamed: onProgress callback threw', err);
-          }
-        })();
+/** The result of one reply and the span's outcome for it, read the same way
+ * whether the reply was streamed or sent whole. */
+function readMessage(final: Anthropic.Message): { result: CallResult; outcome: GenAISpanOutcome } {
+  const texts: string[] = [];
+  const toolUses: ToolUse[] = [];
+  const progressToolUses: { id: string; input: Record<string, unknown> }[] = [];
+  for (const block of final.content) {
+    if (block.type === 'text') {
+      texts.push(block.text);
+    } else if (block.type === 'tool_use' && block.name === 'report_progress') {
+      progressToolUses.push({
+        id: block.id,
+        input: (block.input ?? {}) as Record<string, unknown>,
+      });
+    } else if (block.type === 'tool_use') {
+      toolUses.push({
+        id: block.id,
+        name: block.name,
+        input: (block.input ?? {}) as Record<string, unknown>,
       });
     }
+  }
 
-    const final = await stream.finalMessage();
+  // The SDK's stable Usage type has cache fields as `number | null`;
+  // the beta variants have them as plain numbers. Null-coalesce to 0
+  // either way so the rollup is well-formed.
+  const u = final.usage;
+  const cacheCreation = (u as unknown as { cache_creation?: CacheCreationBreakdown })
+    .cache_creation;
+  const result: CallResult = {
+    text: texts.join('\n'),
+    toolUses,
+    progressToolUses,
+    rawUsage: {
+      inputTokens: u.input_tokens ?? 0,
+      outputTokens: u.output_tokens ?? 0,
+      cacheCreationInputTokens: u.cache_creation_input_tokens ?? 0,
+      cacheReadInputTokens: u.cache_read_input_tokens ?? 0,
+      cacheCreationEphemeral5mInputTokens: cacheCreation?.ephemeral_5m_input_tokens,
+      cacheCreationEphemeral1hInputTokens: cacheCreation?.ephemeral_1h_input_tokens,
+    },
+    stopReason: final.stop_reason ?? '',
+    responseId: final.id,
+  };
 
-    const texts: string[] = [];
-    const toolUses: ToolUse[] = [];
-    const progressToolUses: { id: string; input: Record<string, unknown> }[] = [];
-    for (const block of final.content) {
-      if (block.type === 'text') {
-        texts.push(block.text);
-      } else if (block.type === 'tool_use' && block.name === 'report_progress') {
-        progressToolUses.push({
-          id: block.id,
-          input: (block.input ?? {}) as Record<string, unknown>,
-        });
-      } else if (block.type === 'tool_use') {
-        toolUses.push({
-          id: block.id,
-          name: block.name,
-          input: (block.input ?? {}) as Record<string, unknown>,
-        });
-      }
-    }
-
-    // The SDK's stable Usage type has cache fields as `number | null`;
-    // the beta variants have them as plain numbers. Null-coalesce to 0
-    // either way so the rollup is well-formed.
-    const u = final.usage;
-    const cacheCreation = (u as unknown as { cache_creation?: CacheCreationBreakdown })
-      .cache_creation;
-    const result: StreamedResult = {
-      text: texts.join('\n'),
-      toolUses,
-      progressToolUses,
-      rawUsage: {
-        inputTokens: u.input_tokens ?? 0,
-        outputTokens: u.output_tokens ?? 0,
-        cacheCreationInputTokens: u.cache_creation_input_tokens ?? 0,
-        cacheReadInputTokens: u.cache_read_input_tokens ?? 0,
-        cacheCreationEphemeral5mInputTokens: cacheCreation?.ephemeral_5m_input_tokens,
-        cacheCreationEphemeral1hInputTokens: cacheCreation?.ephemeral_1h_input_tokens,
-      },
-      stopReason: final.stop_reason ?? '',
+  return {
+    result,
+    outcome: {
+      // providerRequestId: neither `messages.stream` nor `messages.create` as
+      // called here exposes the response's request-id header, so the message
+      // id (`final.id`, the value of `responseId`) stands in for it.
+      responseModel: final.model,
       responseId: final.id,
-    };
-
-    return {
-      result,
-      outcome: {
-        // providerRequestId: the request-id HTTP header isn't reachable here —
-        // the Anthropic SDK's streaming surface (`messages.stream`) doesn't
-        // expose the raw HTTP response the way `.create().withResponse()`
-        // does. Falling back to the message id (`final.id`, same value as
-        // `responseId`/gen_ai.response.id) as the next-best "the provider's
-        // own id for this call" — real, just not the header.
-        responseModel: final.model,
-        responseId: final.id,
-        providerRequestId: final.id,
-        // Every input token, cached ones included: see spanInputTokensWithCache.
-        inputTokens: spanInputTokensWithCache(
-          u.input_tokens,
-          u.cache_read_input_tokens,
-          u.cache_creation_input_tokens
-        ),
-        // The provider's own values, not `rawUsage`'s zero-filled ones (src/otel.ts's header).
-        outputTokens: u.output_tokens ?? undefined,
-        cacheReadInputTokens: u.cache_read_input_tokens ?? undefined,
-        cacheCreationInputTokens: u.cache_creation_input_tokens ?? undefined,
-        cacheCreationEphemeral5mInputTokens: result.rawUsage.cacheCreationEphemeral5mInputTokens,
-        cacheCreationEphemeral1hInputTokens: result.rawUsage.cacheCreationEphemeral1hInputTokens,
-      },
-    };
-  });
+      providerRequestId: final.id,
+      // Every input token, cached ones included: see spanInputTokensWithCache.
+      inputTokens: spanInputTokensWithCache(
+        u.input_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens
+      ),
+      // The provider's own values, not `rawUsage`'s zero-filled ones (src/otel.ts's header).
+      outputTokens: u.output_tokens ?? undefined,
+      cacheReadInputTokens: u.cache_read_input_tokens ?? undefined,
+      cacheCreationInputTokens: u.cache_creation_input_tokens ?? undefined,
+      cacheCreationEphemeral5mInputTokens: result.rawUsage.cacheCreationEphemeral5mInputTokens,
+      cacheCreationEphemeral1hInputTokens: result.rawUsage.cacheCreationEphemeral1hInputTokens,
+    },
+  };
 }
 
 function shapeUsage(
   provider: string,
-  raw: StreamedResult['rawUsage'],
+  raw: CallResult['rawUsage'],
   direction: ModelClass,
   route: CredentialRoute,
   modelId: string,
@@ -473,7 +522,7 @@ function shapeUsage(
  * it — see {@link TokenUsage.cacheCreationEphemeral5mInputTokens}'s
  * "undefined when absent" contract: a sum defaulting to 0 would claim
  * "reported zero" for calls that never saw the field. */
-type UsageCounts = StreamedResult['rawUsage'];
+type UsageCounts = CallResult['rawUsage'];
 
 function emptyUsageCounts(): UsageCounts {
   return {
@@ -551,77 +600,71 @@ export async function chat(
   const routesSeen: CredentialRoute[] = [];
 
   for (let attempt = 0; attempt <= MAX_PROGRESS_CONTINUATIONS; attempt++) {
-    const streamed = await streamedCall(
-      transport,
-      options.apiKey ?? null,
-      (systemPrefix) =>
-        buildRequest({
-          modelClass,
-          systemPrompt: options.systemPrompt,
-          turns: messages,
-          tools: options.onProgress ? [REPORT_PROGRESS_TOOL] : undefined,
-          // A continuation re-sends the growing history; cache its prefix.
-          cacheConversation: attempt > 0,
-          cache: options.cache,
-          systemPrefix,
-          model: options.model,
-          maxTokens: options.maxTokens,
-        }),
-      options.onProgress,
-      options.onRetry,
-      options.abortSignal
+    const answer = await modelCall(transport, options, (systemPrefix) =>
+      buildRequest({
+        modelClass,
+        systemPrompt: options.systemPrompt,
+        turns: messages,
+        tools: options.onProgress ? [REPORT_PROGRESS_TOOL] : undefined,
+        // A continuation re-sends the growing history; cache its prefix.
+        cacheConversation: attempt > 0,
+        cache: options.cache,
+        systemPrefix,
+        model: options.model,
+        maxTokens: options.maxTokens,
+      })
     );
-    routesSeen.push(streamed.route);
+    routesSeen.push(answer.route);
 
-    addUsageCounts(aggregate, streamed.rawUsage);
+    addUsageCounts(aggregate, answer.rawUsage);
     await fireUsageHook(
       options.onUsage,
       shapeUsage(
         transport.provider,
-        streamed.rawUsage,
+        answer.rawUsage,
         modelClass,
-        streamed.route,
+        answer.route,
         modelId,
-        streamed.responseId
+        answer.responseId
       ),
       scope
     );
 
-    if (streamed.text) {
-      if (streamed.stopReason && streamed.stopReason !== 'end_turn') {
+    if (answer.text) {
+      if (answer.stopReason && answer.stopReason !== 'end_turn') {
         console.warn(
-          `${scope}: response stop_reason=${streamed.stopReason} (model=${models[modelClass]}, output_tokens=${streamed.rawUsage.outputTokens})`
+          `${scope}: response stop_reason=${answer.stopReason} (model=${models[modelClass]}, output_tokens=${answer.rawUsage.outputTokens})`
         );
       }
       return {
-        content: streamed.text,
+        content: answer.text,
         usage: shapeUsage(
           transport.provider,
           aggregate,
           modelClass,
           combineRoutes(routesSeen),
           modelId,
-          streamed.responseId
+          answer.responseId
         ),
-        stopReason: streamed.stopReason,
-        stopKind: anthropicStopKind(streamed.stopReason),
+        stopReason: answer.stopReason,
+        stopKind: anthropicStopKind(answer.stopReason),
       };
     }
 
     // No text. If the turn ended on a progress-only tool call and we
     // still have budget, acknowledge it and continue to the answer.
     if (
-      streamed.stopReason === 'tool_use' &&
-      streamed.progressToolUses.length > 0 &&
+      answer.stopReason === 'tool_use' &&
+      answer.progressToolUses.length > 0 &&
       attempt < MAX_PROGRESS_CONTINUATIONS
     ) {
-      const assistantBlocks: ContentBlock[] = streamed.progressToolUses.map((p) => ({
+      const assistantBlocks: ContentBlock[] = answer.progressToolUses.map((p) => ({
         type: 'tool_use',
         id: p.id,
         name: 'report_progress',
         input: p.input,
       }));
-      const toolResultBlocks: ContentBlock[] = streamed.progressToolUses.map((p) => ({
+      const toolResultBlocks: ContentBlock[] = answer.progressToolUses.map((p) => ({
         type: 'tool_result',
         tool_use_id: p.id,
         content: 'ok',
@@ -636,8 +679,8 @@ export async function chat(
 
     // No text and nothing to continue on — a genuinely empty response.
     throw new EmptyResponseError(
-      `${scope}: response had no text content (stop_reason=${streamed.stopReason})`,
-      { stopReason: streamed.stopReason, stopKind: anthropicStopKind(streamed.stopReason) }
+      `${scope}: response had no text content (stop_reason=${answer.stopReason})`,
+      { stopReason: answer.stopReason, stopKind: anthropicStopKind(answer.stopReason) }
     );
   }
 
@@ -670,49 +713,33 @@ export async function chatWithTools(
     ? [...options.tools, REPORT_PROGRESS_TOOL]
     : options.tools;
 
-  const streamed = await streamedCall(
-    transport,
-    options.apiKey ?? null,
-    (systemPrefix) =>
-      buildRequest({
-        modelClass,
-        systemPrompt: options.systemPrompt,
-        turns: options.turns,
-        tools: augmentedTools,
-        cache: options.cache,
-        systemPrefix,
-        model: options.model,
-        maxTokens: options.maxTokens,
-      }),
-    options.onProgress,
-    options.onRetry,
-    options.abortSignal
+  const answer = await modelCall(transport, options, (systemPrefix) =>
+    buildRequest({
+      modelClass,
+      systemPrompt: options.systemPrompt,
+      turns: options.turns,
+      tools: augmentedTools,
+      cache: options.cache,
+      systemPrefix,
+      model: options.model,
+      maxTokens: options.maxTokens,
+    })
   );
 
-  if (
-    streamed.stopReason &&
-    streamed.stopReason !== 'end_turn' &&
-    streamed.stopReason !== 'tool_use'
-  ) {
+  if (answer.stopReason && answer.stopReason !== 'end_turn' && answer.stopReason !== 'tool_use') {
     console.warn(
-      `${scope}: response stop_reason=${streamed.stopReason} (model=${modelId}, output_tokens=${streamed.rawUsage.outputTokens})`
+      `${scope}: response stop_reason=${answer.stopReason} (model=${modelId}, output_tokens=${answer.rawUsage.outputTokens})`
     );
   }
 
-  const usage = shapeUsage(
-    transport.provider,
-    streamed.rawUsage,
-    modelClass,
-    streamed.route,
-    modelId
-  );
+  const usage = shapeUsage(transport.provider, answer.rawUsage, modelClass, answer.route, modelId);
   await fireUsageHook(options.onUsage, usage, scope);
 
   return {
-    toolUses: streamed.toolUses,
-    text: streamed.text,
-    stopReason: streamed.stopReason,
-    stopKind: anthropicStopKind(streamed.stopReason),
+    toolUses: answer.toolUses,
+    text: answer.text,
+    stopReason: answer.stopReason,
+    stopKind: anthropicStopKind(answer.stopReason),
     usage,
   };
 }
@@ -773,48 +800,42 @@ export async function chatWithToolLoop(
     // is starting the NEXT iteration.
     throwIfAborted(options.abortSignal);
 
-    const streamed = await streamedCall(
-      transport,
-      options.apiKey ?? null,
-      (systemPrefix) =>
-        buildRequest({
-          modelClass,
-          systemPrompt: options.systemPrompt,
-          turns: messages,
-          tools: augmentedTools,
-          // Each iteration re-sends the growing history; a breakpoint on
-          // the last message lets the next iteration read this prefix
-          // from cache instead of reprocessing it.
-          cacheConversation: true,
-          cache: options.cache,
-          systemPrefix,
-          model: options.model,
-          maxTokens: options.maxTokens,
-        }),
-      options.onProgress,
-      options.onRetry,
-      options.abortSignal
+    const answer = await modelCall(transport, options, (systemPrefix) =>
+      buildRequest({
+        modelClass,
+        systemPrompt: options.systemPrompt,
+        turns: messages,
+        tools: augmentedTools,
+        // Each iteration re-sends the growing history; a breakpoint on
+        // the last message lets the next iteration read this prefix
+        // from cache instead of reprocessing it.
+        cacheConversation: true,
+        cache: options.cache,
+        systemPrefix,
+        model: options.model,
+        maxTokens: options.maxTokens,
+      })
     );
 
-    routesSeen.push(streamed.route);
+    routesSeen.push(answer.route);
 
     // Per-iteration usage hook + aggregate tally.
     const iterUsage = shapeUsage(
       transport.provider,
-      streamed.rawUsage,
+      answer.rawUsage,
       modelClass,
-      streamed.route,
+      answer.route,
       modelId
     );
-    addUsageCounts(aggregateUsage, streamed.rawUsage);
+    addUsageCounts(aggregateUsage, answer.rawUsage);
     await fireUsageHook(options.onUsage, iterUsage, scope);
 
     if (options.onIteration) {
       try {
         await options.onIteration({
           iteration,
-          toolUses: streamed.toolUses,
-          stopReason: streamed.stopReason,
+          toolUses: answer.toolUses,
+          stopReason: answer.stopReason,
         });
       } catch (err) {
         console.warn('chatWithToolLoop: onIteration callback threw', err);
@@ -822,9 +843,9 @@ export async function chatWithToolLoop(
     }
 
     // No more tools to call — we have the model's final answer.
-    if (streamed.toolUses.length === 0) {
+    if (answer.toolUses.length === 0) {
       return {
-        text: streamed.text,
+        text: answer.text,
         toolUses: allToolUses,
         toolResults: allToolResults,
         iterations: iteration,
@@ -838,17 +859,17 @@ export async function chatWithToolLoop(
       };
     }
 
-    allToolUses.push(...streamed.toolUses);
+    allToolUses.push(...answer.toolUses);
 
     // Build the assistant content this iteration produced, including
     // both the text (if any) and the tool_use blocks. The next call
     // must include this verbatim so the model recognises the
     // tool_result blocks that follow.
     const assistantBlocks: ContentBlock[] = [];
-    if (streamed.text) {
-      assistantBlocks.push({ type: 'text', text: streamed.text });
+    if (answer.text) {
+      assistantBlocks.push({ type: 'text', text: answer.text });
     }
-    for (const u of streamed.toolUses) {
+    for (const u of answer.toolUses) {
       assistantBlocks.push({
         type: 'tool_use',
         id: u.id,
@@ -859,7 +880,7 @@ export async function chatWithToolLoop(
 
     // Execute each tool_use; collect tool_result blocks.
     const toolResultBlocks: ContentBlock[] = [];
-    for (const use of streamed.toolUses) {
+    for (const use of answer.toolUses) {
       // Never collapsed: this adapter's ContentBlock already mirrors
       // Anthropic's own wire shape, so an image/document block the
       // executor returns passes through unchanged into tool_result.content.
@@ -896,37 +917,31 @@ export async function chatWithToolLoop(
   // caller has aborted: then the abort's error is thrown.
   throwIfAborted(options.abortSignal);
   try {
-    const finalStreamed = await streamedCall(
-      transport,
-      options.apiKey ?? null,
-      (systemPrefix) =>
-        buildRequest({
-          modelClass,
-          systemPrompt: options.systemPrompt,
-          turns: messages,
-          tools: [], // no tools → the model must answer in text
-          cacheConversation: true,
-          cache: options.cache,
-          systemPrefix,
-          model: options.model,
-          maxTokens: options.maxTokens,
-        }),
-      options.onProgress,
-      options.onRetry,
-      options.abortSignal
+    const finalAnswer = await modelCall(transport, options, (systemPrefix) =>
+      buildRequest({
+        modelClass,
+        systemPrompt: options.systemPrompt,
+        turns: messages,
+        tools: [], // no tools → the model must answer in text
+        cacheConversation: true,
+        cache: options.cache,
+        systemPrefix,
+        model: options.model,
+        maxTokens: options.maxTokens,
+      })
     );
-    routesSeen.push(finalStreamed.route);
+    routesSeen.push(finalAnswer.route);
     const finalUsage = shapeUsage(
       transport.provider,
-      finalStreamed.rawUsage,
+      finalAnswer.rawUsage,
       modelClass,
-      finalStreamed.route,
+      finalAnswer.route,
       modelId
     );
-    addUsageCounts(aggregateUsage, finalStreamed.rawUsage);
+    addUsageCounts(aggregateUsage, finalAnswer.rawUsage);
     await fireUsageHook(options.onUsage, finalUsage, scope);
     return {
-      text: finalStreamed.text,
+      text: finalAnswer.text,
       toolUses: allToolUses,
       toolResults: allToolResults,
       iterations: iteration,

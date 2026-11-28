@@ -62,6 +62,10 @@ function resolveAnthropicAuth(
   return null;
 }
 
+/** The SDK's default request timeout in milliseconds, the `DEFAULT_TIMEOUT` of
+ * the client class this route builds. */
+export const SDK_DEFAULT_TIMEOUT_MS: number = Anthropic.DEFAULT_TIMEOUT;
+
 /** The one place this route constructs an SDK client. `maxRetries: 0` turns the
  * SDK's own retries off: the library's retry policy (`../retry-policy.ts`),
  * applied in `./adapter.ts`, is the only retry a request gets. */

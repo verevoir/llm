@@ -22,6 +22,15 @@
 - **Project and region are required with either**, as both are in the path the SDK builds; a stand-in takes any plain value. The kept client is rebuilt when any of project, region, address or token changes. `route` is `'google-cloud'` either way.
 - **The span's `gen_ai.provider.name` is `gcp.vertex_ai` at any address**: it names the home of the wire format, not the address called.
 
+**`ChatOptions.stream: false` asks `@verevoir/llm/anthropic` and `/vertex` for the reply as one whole response instead of a stream**, for a proxy or transport that does not carry server-sent events. The default is `true`: a caller who does not set it gets a stream.
+
+- **Each request is the SDK's `messages.create`**, on `chat`, `chatWithTools` and every call `chatWithToolLoop` makes, and its reply is read by the one reader a stream's final message goes through: the same text, tool uses, `stopReason`, `stopKind` and usage, the 5m/1h cache-write split included, and the same span. On `/vertex` the Vertex client sends it, to `:rawPredict`.
+- **A timeout is given with each one.** The Anthropic SDK refuses an unstreamed request whose `max_tokens` it expects to take longer than its default request timeout, unless the call gives a timeout. The library gives the SDK's expected time for the `max_tokens` sent, computed as the SDK's `calculateNonstreamingTimeout` computes it (quoted at `wholeRequestTimeoutMs` in `src/anthropic/adapter.ts`), and never less than the SDK's `DEFAULT_TIMEOUT`, which each route reads from its own client class.
+- **Retries, abort and the span wrap it as they wrap a stream.** A whole request that times out is sent again at once, at most `TIMEOUT_RETRIES` times, so one that is never answered is given up after `1 + TIMEOUT_RETRIES` times its timeout.
+- **`onProgress` is called once the reply has arrived**, once for each `report_progress` call it holds, instead of live.
+- **`/claude-cli` accepts `stream` and ignores it**, as it does `maxTokens`; every other adapter ignores it too.
+- **Tests.** The shared fakes in `src/test-support/` answer `messages.create` (`anthropicCreate`, `vertexCreate`), carry the real SDK's `DEFAULT_TIMEOUT`, and build a bare message with `messageOf`.
+
 ## [0.47.0] — 2026-11-28
 
 **The OpenTelemetry span's `gen_ai.provider.name` is now the conventions' well-known value wherever one applies.** The registry at `semantic-conventions-genai` v0.1.0 says that if one of its values applies, it MUST be used. Only the span changes: the `provider` on what `chat()`, `chatWithTools` and `chatWithToolLoop` return, which pricing and routing key on, is unchanged on every adapter, as is the `ModelSpan` given to `setModelSpanSink`.

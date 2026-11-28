@@ -525,6 +525,28 @@ export interface ChatOptions {
    */
   maxTokens?: number;
   /**
+   * Whether the reply comes as a stream (`true`, and absent) or as one whole
+   * response (`false`), for a proxy or transport that does not carry
+   * server-sent events.
+   *
+   * Acted on by `@verevoir/llm/anthropic` and `/vertex`, on `chat`,
+   * `chatWithTools` and every call `chatWithToolLoop` makes. With `false`
+   * each request is the SDK's `messages.create`, given a `timeout` of the
+   * SDK's expected time for the output limit sent, never less than the
+   * SDK's default request timeout (`wholeRequestTimeoutMs` in
+   * `src/anthropic/adapter.ts` quotes the SDK's source for both). The reply
+   * is read exactly as a stream's final message is, so the text, tool
+   * calls, stop reason, usage and span are the same. The retry policy and
+   * `abortSignal` apply to it as to a stream; a whole request that times
+   * out is sent again as a stream that times out is. `onProgress` is called
+   * once the reply has arrived, once for each `report_progress` call it
+   * holds, rather than live.
+   *
+   * `/claude-cli` accepts and ignores it, as it does `maxTokens`. Every
+   * other adapter accepts and ignores it too.
+   */
+  stream?: boolean;
+  /**
    * Optional control over provider prompt caching for this call.
    *
    * - `'default'` (and absent) — the adapter's standard cache breakpoints
@@ -614,7 +636,8 @@ export interface ChatOptions {
   /**
    * Optional hook invoked LIVE during the call when the model emits
    * `report_progress`. When set, the adapter auto-injects the
-   * `report_progress` tool into the request.
+   * `report_progress` tool into the request. With `stream: false` it is
+   * invoked once the reply has arrived instead: see {@link ChatOptions.stream}.
    */
   onProgress?: (info: ProgressInfo) => Promise<void>;
   /**

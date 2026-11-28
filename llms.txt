@@ -198,6 +198,18 @@ and ignore it. `usage.model` and the
 model span report the id sent; `usage.direction` stays the `modelClass` asked
 for (`'reasoning'` when none was given).
 
+`ChatOptions.stream` (default `true`): with `false`, `/anthropic` and `/vertex`
+send each request of `chat`, `chatWithTools` and `chatWithToolLoop` as one
+whole response (`messages.create`) instead of a stream, for a transport that
+does not carry server-sent events. The reply is read as a stream's final
+message is (same text, tool uses, stop reason, usage and span). Each such
+request is given a timeout of the SDK's expected time for the `max_tokens`
+sent, never less than the SDK's `DEFAULT_TIMEOUT`, and is retried and aborted
+as a stream is; a timed-out one is sent again at once, at most
+`TIMEOUT_RETRIES` times. `onProgress` is called once the reply has arrived,
+for each `report_progress` call it holds. `/claude-cli` and every other
+adapter accept and ignore it.
+
 ## Tool calling
 
 Each adapter exposes, alongside `chat()`:
@@ -275,7 +287,8 @@ error event part-way through a streamed answer, as `classifyLlmError` reads
 it); and an error whose message names a 429, 500, 502 or 503. Never retried:
 a response with `x-should-retry: false`, any other 4xx (400, 401, 403, 404,
 422), a stream's error event of any other type, a stream cut off with no
-error event. Every `/anthropic` and `/vertex` request is streamed; the answer
+error event. Every `/anthropic` and `/vertex` request is streamed unless the
+call gives `stream: false`; the answer
 is read only from a stream that completed, so a retry never repeats text a
 failed stream delivered (an `onProgress` report the failed stream completed
 may be reported again by the retry). A retried

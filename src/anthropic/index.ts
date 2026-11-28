@@ -22,7 +22,13 @@
 
 import * as adapter from './adapter.js';
 import { GEN_AI_PROVIDER_ANTHROPIC } from '../otel.js';
-import { isAuthError, noteOAuthRejected, oauthSystemIdentity, resolveClient } from './client.js';
+import {
+  SDK_DEFAULT_TIMEOUT_MS,
+  isAuthError,
+  noteOAuthRejected,
+  oauthSystemIdentity,
+  resolveClient,
+} from './client.js';
 import { PROVIDER, CATALOG, CONNECTION } from './catalog.js';
 import {
   type ChatOptions,
@@ -100,6 +106,7 @@ registerProviderConnection(CONNECTION);
 const transport: adapter.AnthropicTransport = {
   provider: PROVIDER,
   spanProvider: GEN_AI_PROVIDER_ANTHROPIC,
+  sdkDefaultTimeoutMs: SDK_DEFAULT_TIMEOUT_MS,
   resolveClient(perCallApiKey) {
     const { client, oauth } = resolveClient(perCallApiKey);
     return { client, route: oauth ? 'subscription-oauth' : 'api-key' };

@@ -14,12 +14,14 @@ import {
 vi.mock('@anthropic-ai/vertex-sdk', () => import('../test-support/anthropic-vertex-sdk.js'));
 vi.mock('@anthropic-ai/sdk', () => import('../test-support/anthropic-sdk.js'));
 
-import { vertexStream, vertexCtor } from '../test-support/anthropic-vertex-sdk.js';
+import { vertexCreate, vertexStream, vertexCtor } from '../test-support/anthropic-vertex-sdk.js';
 import {
   ANTHROPIC_ZERO_USAGE as ZERO_USAGE,
+  anthropicCreate as directCreate,
   anthropicCtor as directCtor,
   anthropicStream as directStream,
   failingStream,
+  messageOf,
   messageStream,
   type AnthropicBlock,
 } from '../test-support/anthropic-sdk.js';
@@ -68,7 +70,15 @@ const ENV = [
 const saved: Record<string, string | undefined> = {};
 
 beforeEach(() => {
-  for (const mock of [vertexStream, vertexCtor, directStream, directCtor]) mock.mockReset();
+  for (const mock of [
+    vertexStream,
+    vertexCreate,
+    vertexCtor,
+    directStream,
+    directCreate,
+    directCtor,
+  ])
+    mock.mockReset();
   resetClientForTests();
   resetClientStateForTests();
   for (const k of ENV) {
@@ -264,6 +274,28 @@ describe('@verevoir/llm/vertex — credentials and addressing', () => {
     await chat(BASE);
 
     expect(vertexCtor).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('@verevoir/llm/vertex — a request sent whole', () => {
+  it("with stream: false, calls the Vertex client's messages.create, and no other client's", async () => {
+    vertexCreate.mockResolvedValue(messageOf([{ type: 'text', text: 'whole' }], 'end_turn'));
+
+    const reply = await chat({ ...BASE, stream: false });
+
+    expect({
+      content: reply.content,
+      vertexCreate: vertexCreate.mock.calls.length,
+      vertexStream: vertexStream.mock.calls.length,
+      directCreate: directCreate.mock.calls.length,
+      directCtor: directCtor.mock.calls.length,
+    }).toEqual({
+      content: 'whole',
+      vertexCreate: 1,
+      vertexStream: 0,
+      directCreate: 0,
+      directCtor: 0,
+    });
   });
 });
 

@@ -26,7 +26,7 @@
 
 import * as adapter from '../anthropic/adapter.js';
 import { GEN_AI_PROVIDER_GCP_VERTEX_AI } from '../otel.js';
-import { resolveClient } from './client.js';
+import { SDK_DEFAULT_TIMEOUT_MS, resolveClient } from './client.js';
 import type {
   ChatOptions,
   ChatReply,
@@ -48,6 +48,7 @@ export type { ContentBlock };
 const transport: adapter.AnthropicTransport = {
   provider: PROVIDER,
   spanProvider: GEN_AI_PROVIDER_GCP_VERTEX_AI,
+  sdkDefaultTimeoutMs: SDK_DEFAULT_TIMEOUT_MS,
   resolveClient,
 };
 
