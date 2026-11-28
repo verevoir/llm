@@ -226,17 +226,28 @@ describe('every adapter — a usage count the provider gave no value for is unse
     }
   );
 
-  it.each(SITES.filter((s) => s.scope !== undefined))(
-    '$site: the sink’s scope is $scope, and the returned providerRequestId is $providerRequestId',
+  it.each(SITES)(
+    '$site: the sink’s one span has scope $scope, route $route, and the call’s input and output counts',
     async (site) => {
-      const { reply, sunk } = await sunkFrom(site);
+      const { sunk } = await sunkFrom(site);
 
-      expect({
-        scope: sunk.map((span) => span.scope),
-        providerRequestId: reply.usage.providerRequestId,
-      }).toEqual({ scope: [site.scope], providerRequestId: site.providerRequestId });
+      const { inputTokens, outputTokens } = site.shape.returned(FULL);
+      expect(
+        sunk.map(({ scope, route, inputTokens, outputTokens }) => ({
+          scope,
+          route,
+          inputTokens,
+          outputTokens,
+        }))
+      ).toEqual([{ scope: site.scope, route: site.route, inputTokens, outputTokens }]);
     }
   );
+
+  it.each(SITES)('$site: the returned providerRequestId is $providerRequestId', async (site) => {
+    const reply = await run(site, site.shape.wire(FULL));
+
+    expect(reply.usage.providerRequestId).toBe(site.providerRequestId);
+  });
 
   it.each(SITES.filter((s) => s.reasoningOnlyOutput !== undefined))(
     '$site: a reply with only a reasoning output count gives the span the adapter’s count of it, or none',

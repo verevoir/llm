@@ -9,8 +9,7 @@ vi.mock('@google/genai', () => import('./test-support/google-genai.js'));
 vi.mock('./claude-cli/session.js', () => import('./test-support/claude-session.js'));
 vi.mock('node:child_process', () => import('./test-support/claude-child.js'));
 
-import { SITES, TOOL, siteNamed, type Reply } from './test-support/sites.js';
-import * as google from './google/index.js';
+import { SITES, siteNamed, type Reply } from './test-support/sites.js';
 import { classifyLlmError, EmptyResponseError } from './index.js';
 
 const CHATS = SITES.filter((s) => s.call === 'chat' && s.stops !== undefined);
@@ -68,23 +67,15 @@ describe('stopKind', () => {
   });
 
   it.each([
-    { call: 'chat', calls: false, kind: 'finished' },
-    { call: 'chat', calls: true, kind: 'tool_use' },
-    { call: 'chatWithTools', calls: false, kind: 'finished' },
-    { call: 'chatWithTools', calls: true, kind: 'tool_use' },
-  ] as const)(
-    '/google $call: STOP with function calls $calls is $kind',
-    async ({ call, calls, kind }) => {
-      siteNamed(`google.${call}`).answer({ word: 'STOP', calls });
-      const result = await google[call]({
-        systemPrompt: 's',
-        turns: [{ role: 'user', content: 'go' }],
-        apiKey: 'k',
-        tools: [TOOL],
-      });
-      expect(result).toMatchObject({ stopReason: 'STOP', stopKind: kind });
-    }
-  );
+    { site: 'google.chat', calls: false, kind: 'finished' },
+    { site: 'google.chat', calls: true, kind: 'tool_use' },
+    { site: 'google.chatWithTools', calls: false, kind: 'finished' },
+    { site: 'google.chatWithTools', calls: true, kind: 'tool_use' },
+  ] as const)('$site: STOP with function calls $calls is $kind', async ({ site, calls, kind }) => {
+    const s = siteNamed(site);
+    s.answer({ word: 'STOP', calls });
+    expect(await s.invoke()).toMatchObject({ stopReason: 'STOP', stopKind: kind });
+  });
 
   it.each(CHATS.filter((s) => s.throwsEmpty))(
     '$adapter chat: an EmptyResponseError carries the word and its kind',

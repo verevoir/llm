@@ -10,8 +10,10 @@
  *   vi.mock('node:child_process', () => import('./test-support/claude-child.js'));
  *   vi.mock('./claude-cli/session.js', () => import('./test-support/claude-session.js'));
  *
- * A site's `answer` scripts the fake its adapter calls, and `invoke` makes the
- * call. The replies are built with the builders of each SDK's own fake.
+ * A site's `answer` resets the fakes its adapter calls and scripts one reply
+ * for each provider call the site makes; `invoke` makes the call, and rejects
+ * with a message naming the site when a fake was called any other number of
+ * times. The replies are built with the builders of each SDK's own fake.
  *
  * The build leaves this directory out (`tsconfig.build.json`), so nothing here
  * is published.
@@ -38,7 +40,8 @@ import * as google from '../google/index.js';
 import * as samba from '../samba/index.js';
 import * as mistral from '../mistral/index.js';
 import * as vertexOpenAI from '../vertex-openai/index.js';
-import type { StopKind, TokenUsage, ToolDef } from '../index.js';
+import type { Mock } from 'vitest';
+import type { CredentialRoute, StopKind, TokenUsage, ToolDef } from '../index.js';
 
 // ── The four usage counts, named apart from any provider ─────────────────
 
@@ -280,10 +283,16 @@ const googleReply = (r: Reply) =>
     usage: r.usage,
   });
 
-/** Every `claude` process: `--version` answers with a version, any other
- * call with an init event and the result, then a clean exit. */
+/** The next `times` `claude` processes: `--version` answers with a version,
+ * any other call with an init event and the result, then a clean exit. */
+function cliProcesses(times: number, result: Record<string, unknown> | undefined) {
+  claudeCli.resetClaudeCliVersionCacheForTests();
+  spawn.mockReset();
+  for (let i = 0; i < times; i++) spawn.mockImplementationOnce(cliProcess(result));
+}
+
 function cliProcess(result: Record<string, unknown> | undefined) {
-  spawn.mockImplementation((_cmd: string, args: string[]) => {
+  return (_cmd: string, args: string[]) => {
     const { child } = fakeClaudeChild();
     const out = args.includes('--version')
       ? '2.1.243 (Claude Code)\n'
@@ -295,7 +304,7 @@ function cliProcess(result: Record<string, unknown> | undefined) {
       child.emit('close', 0, null);
     });
     return child;
-  });
+  };
 }
 
 const cliResult = (r: Reply) =>
@@ -324,7 +333,7 @@ const sessionTurn = (r: Reply) => ({
 
 // ── Every place an adapter answers a call ────────────────────────────────
 
-export const TOOL: ToolDef = {
+const TOOL: ToolDef = {
   name: 'lookup',
   description: 'look something up',
   input_schema: { type: 'object', properties: {} },
@@ -340,6 +349,14 @@ export interface CallResult {
   stopKind?: StopKind;
 }
 
+/**
+ * One site. `site`, `adapter`, `call`, `answer` and `invoke` are read by both
+ * suites. `span-usage.test.ts` alone reads `shape`, `spanProvider`,
+ * `usageProvider`, `route`, `toleratesNoUsage`, `reasoningOnlyOutput`, `scope`
+ * and `providerRequestId`; `stop-kind.test.ts` alone reads `stops`, `cutOff`,
+ * `throwsEmpty` and `emptyMessage`. Every column is set on every site it
+ * applies to; an optional column left unset is one the site has no value for.
+ */
 export interface Site {
   site: string;
   /** The subpath the adapter is imported from. */
@@ -350,6 +367,8 @@ export interface Site {
   spanProvider: string;
   /** The `provider` on the returned usage and on the model-span sink's span. */
   usageProvider: string;
+  /** The `route` on the model-span sink's span. */
+  route: CredentialRoute;
   /** Whether the call survives a reply with no usage object at all. The
    * Anthropic SDK declares `usage` on every message, and the adapter reads
    * it unguarded, so those sites are given an empty usage object instead. */
@@ -365,19 +384,17 @@ export interface Site {
    * an error built without its second argument holds. */
   cutOff?: Reply;
   /** The message of the `EmptyResponseError` a reply with no text and the
-   * {@link cutOff} word rejects with; unset on the sites that do not reject,
-   * and on `/anthropic` and `/vertex`, whose own tests hold it. */
+   * {@link cutOff} word rejects with, on the sites that reject. */
   emptyMessage?: string;
   /** Set on the `chat` sites where a reply with no text rejects with an
    * `EmptyResponseError`. */
   throwsEmpty?: true;
-  /** The model-span sink's `scope`; unset on `/anthropic` and `/vertex`,
-   * whose own tests hold it. */
-  scope?: string;
+  /** The model-span sink's `scope`. */
+  scope: string;
   /** The returned usage's `providerRequestId`: the reply's id, unset where
-   * the call returns none. A Gemini reply carries no id; the factory's
-   * `chatWithTools` returns none; the factory's and `/google`'s tool loops
-   * return the sum of their calls, which has none. */
+   * the call returns none. A Gemini reply carries no id; the Anthropic and
+   * factory `chatWithTools` return none; every tool loop but `/claude-cli`'s
+   * returns the sum of its calls, which has none. */
   providerRequestId?: string;
   answer: (r: Reply) => void;
   invoke: () => Promise<CallResult>;
@@ -385,26 +402,63 @@ export interface Site {
 
 const withUsage = (shape: Shape, r: Reply): Reply => ({ usage: shape.wire(FULL), ...r });
 
+/** Each fake a site's call reaches, and how many calls it answers. */
+type Expected = readonly (readonly [Mock, number])[];
+
+/** `call`, then a rejection naming `site` when any fake of `expected` was
+ * called other than its number of times since the site's `answer`. */
+function counted(site: string, expected: Expected, call: () => Promise<CallResult>) {
+  return async (): Promise<CallResult> => {
+    const settled = await call().then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error })
+    );
+    const made = expected.map(([fake]) => fake.mock.calls.length);
+    const wanted = expected.map(([, times]) => times);
+    if (made.some((n, i) => n !== wanted[i])) {
+      throw new Error(
+        `${site}: the provider fakes were called ${made.join(' + ')} times; the site answers ${wanted.join(' + ')}`
+      );
+    }
+    if (!settled.ok) throw settled.error;
+    return settled.value;
+  };
+}
+
+/** Reset `fake` and script `reply` as its one answer. */
+function once(fake: Mock, reply: unknown, returns: 'value' | 'promise') {
+  fake.mockReset();
+  if (returns === 'value') fake.mockReturnValueOnce(reply);
+  else fake.mockResolvedValueOnce(reply);
+}
+
 const ANTHROPIC_CUT_OFF: Reply = { word: 'max_tokens' };
 const COMPAT_CUT_OFF: Reply = { word: 'length' };
 
 export const SITES: Site[] = [
   ...(
     [
-      ['anthropic', anthropicStream, anthropic, { ...BASE, apiKey: 'sk-test' }, 'anthropic'],
-      ['vertex', vertexStream, vertex, BASE, 'gcp.vertex_ai'],
+      [
+        'anthropic',
+        anthropicStream,
+        anthropic,
+        { ...BASE, apiKey: 'sk-test' },
+        'anthropic',
+        'api-key',
+      ],
+      ['vertex', vertexStream, vertex, BASE, 'gcp.vertex_ai', 'google-cloud'],
     ] as const
-  ).flatMap(([name, stream, a, base, spanProvider]): Site[] => {
+  ).flatMap(([name, stream, a, base, spanProvider, route]): Site[] => {
     const common = {
       adapter: `/${name}`,
       shape: ANTHROPIC_SHAPE,
       spanProvider,
       usageProvider: name,
+      route,
       toleratesNoUsage: false,
-      answer: (r: Reply) => {
-        stream.mockReturnValue(anthropicMessage(withUsage(ANTHROPIC_SHAPE, r)));
-      },
+      answer: (r: Reply) => once(stream, anthropicMessage(withUsage(ANTHROPIC_SHAPE, r)), 'value'),
     };
+    const one: Expected = [[stream, 1]];
     return [
       {
         ...common,
@@ -413,20 +467,29 @@ export const SITES: Site[] = [
         stops: ANTHROPIC_STOPS,
         cutOff: ANTHROPIC_CUT_OFF,
         throwsEmpty: true,
-        invoke: () => a.chat(base),
+        emptyMessage: `${name}.chat: response had no text content (stop_reason=max_tokens)`,
+        scope: `${name}.chat`,
+        providerRequestId: ID.anthropic,
+        invoke: counted(`${name}.chat`, one, () => a.chat(base)),
       },
       {
         ...common,
         site: `${name}.chatWithTools`,
         call: 'chatWithTools',
         cutOff: ANTHROPIC_CUT_OFF,
-        invoke: () => a.chatWithTools({ ...base, tools: [TOOL] }),
+        scope: `${name}.chatWithTools`,
+        invoke: counted(`${name}.chatWithTools`, one, () =>
+          a.chatWithTools({ ...base, tools: [TOOL] })
+        ),
       },
       {
         ...common,
         site: `${name}.chatWithToolLoop`,
         call: 'chatWithToolLoop',
-        invoke: () => a.chatWithToolLoop({ ...base, tools: [TOOL], executor: async () => 'x' }),
+        scope: `${name}.chatWithToolLoop`,
+        invoke: counted(`${name}.chatWithToolLoop`, one, () =>
+          a.chatWithToolLoop({ ...base, tools: [TOOL], executor: async () => 'x' })
+        ),
       },
     ];
   }),
@@ -436,12 +499,18 @@ export const SITES: Site[] = [
       shape: ANTHROPIC_SHAPE,
       spanProvider: 'anthropic',
       usageProvider: 'claude-cli',
+      route: 'subscription-oauth',
       toleratesNoUsage: true,
-    };
+    } as const;
+    // A held session spawns `claude --version` alone; its turn is the session module's.
     const held = (r: Reply) => {
-      cliProcess(undefined);
-      runSessionTurn.mockResolvedValue(sessionTurn(withUsage(ANTHROPIC_SHAPE, r)));
+      cliProcesses(1, undefined);
+      once(runSessionTurn, sessionTurn(withUsage(ANTHROPIC_SHAPE, r)), 'promise');
     };
+    const heldCalls: Expected = [
+      [spawn, 1],
+      [runSessionTurn, 1],
+    ];
     return [
       {
         ...common,
@@ -450,8 +519,9 @@ export const SITES: Site[] = [
         stops: ANTHROPIC_STOPS,
         scope: 'claudeCli.chat',
         providerRequestId: CLI_SESSION_ID,
-        answer: (r: Reply) => cliProcess(cliResult(withUsage(ANTHROPIC_SHAPE, r))),
-        invoke: () => claudeCli.chat(BASE),
+        // The `claude -p` process, and the `claude --version` one.
+        answer: (r: Reply) => cliProcesses(2, cliResult(withUsage(ANTHROPIC_SHAPE, r))),
+        invoke: counted('claude-cli.chat (one-shot)', [[spawn, 2]], () => claudeCli.chat(BASE)),
       },
       {
         ...common,
@@ -460,7 +530,9 @@ export const SITES: Site[] = [
         scope: 'claudeCli.chat',
         providerRequestId: CLI_TURN_UUID,
         answer: held,
-        invoke: () => claudeCli.chat({ ...BASE, session: { id: 'fake-session-id' } as never }),
+        invoke: counted('claude-cli.chat (held session)', heldCalls, () =>
+          claudeCli.chat({ ...BASE, session: { id: 'fake-session-id' } as never })
+        ),
       },
       {
         ...common,
@@ -469,8 +541,9 @@ export const SITES: Site[] = [
         scope: 'claudeCli.chatWithToolLoop',
         providerRequestId: CLI_TURN_UUID,
         answer: held,
-        invoke: () =>
-          claudeCli.chatWithToolLoop({ ...BASE, tools: [TOOL], executor: async () => 'x' }),
+        invoke: counted('claude-cli.chatWithToolLoop', heldCalls, () =>
+          claudeCli.chatWithToolLoop({ ...BASE, tools: [TOOL], executor: async () => 'x' })
+        ),
       },
     ] satisfies Site[];
   })(),
@@ -481,6 +554,7 @@ export const SITES: Site[] = [
     shape: DEEPSEEK_SHAPE,
     spanProvider: 'deepseek',
     usageProvider: 'deepseek',
+    route: 'api-key',
     toleratesNoUsage: true,
     stops: COMPAT_STOPS,
     cutOff: COMPAT_CUT_OFF,
@@ -488,10 +562,9 @@ export const SITES: Site[] = [
     emptyMessage: 'deepseek.chat: response had no text content (finishReason=length)',
     scope: 'deepseek.chat',
     providerRequestId: ID.completion,
-    answer: (r) => {
-      chatCompletionsCreate.mockResolvedValue(completionReply(withUsage(DEEPSEEK_SHAPE, r)));
-    },
-    invoke: () => deepseek.chat(KEYED),
+    answer: (r) =>
+      once(chatCompletionsCreate, completionReply(withUsage(DEEPSEEK_SHAPE, r)), 'promise'),
+    invoke: counted('deepseek.chat', [[chatCompletionsCreate, 1]], () => deepseek.chat(KEYED)),
   },
   {
     site: 'openai.chat',
@@ -500,6 +573,7 @@ export const SITES: Site[] = [
     shape: OPENAI_SHAPE,
     spanProvider: 'openai',
     usageProvider: 'openai',
+    route: 'api-key',
     toleratesNoUsage: true,
     stops: OPENAI_STOPS,
     cutOff: { word: 'incomplete', reason: 'max_output_tokens' },
@@ -507,10 +581,8 @@ export const SITES: Site[] = [
     emptyMessage: 'openai.chat: response had no text content (status=incomplete)',
     scope: 'openai.chat',
     providerRequestId: ID.response,
-    answer: (r) => {
-      responsesCreate.mockResolvedValue(responsesReply(withUsage(OPENAI_SHAPE, r)));
-    },
-    invoke: () => openai.chat(KEYED),
+    answer: (r) => once(responsesCreate, responsesReply(withUsage(OPENAI_SHAPE, r)), 'promise'),
+    invoke: counted('openai.chat', [[responsesCreate, 1]], () => openai.chat(KEYED)),
   },
   ...(() => {
     const common = {
@@ -518,11 +590,12 @@ export const SITES: Site[] = [
       shape: GOOGLE_SHAPE,
       spanProvider: 'gcp.gemini',
       usageProvider: 'google',
+      route: 'api-key',
       toleratesNoUsage: true,
-      answer: (r: Reply) => {
-        generateContent.mockResolvedValue(googleReply(withUsage(GOOGLE_SHAPE, r)));
-      },
-    };
+      answer: (r: Reply) =>
+        once(generateContent, googleReply(withUsage(GOOGLE_SHAPE, r)), 'promise'),
+    } as const;
+    const one: Expected = [[generateContent, 1]];
     return [
       {
         ...common,
@@ -533,7 +606,7 @@ export const SITES: Site[] = [
         throwsEmpty: true,
         emptyMessage: 'google.chat: response had no text content (finish_reason=MAX_TOKENS)',
         scope: 'google.chat',
-        invoke: () => google.chat(KEYED),
+        invoke: counted('google.chat', one, () => google.chat(KEYED)),
       },
       {
         ...common,
@@ -541,15 +614,18 @@ export const SITES: Site[] = [
         call: 'chatWithTools',
         cutOff: { word: 'MAX_TOKENS' },
         scope: 'google.chatWithTools',
-        invoke: () => google.chatWithTools({ ...KEYED, tools: [TOOL] }),
+        invoke: counted('google.chatWithTools', one, () =>
+          google.chatWithTools({ ...KEYED, tools: [TOOL] })
+        ),
       },
       {
         ...common,
         site: 'google.chatWithToolLoop',
         call: 'chatWithToolLoop',
         scope: 'google.chatWithToolLoop',
-        invoke: () =>
-          google.chatWithToolLoop({ ...KEYED, tools: [TOOL], executor: async () => 'x' }),
+        invoke: counted('google.chatWithToolLoop', one, () =>
+          google.chatWithToolLoop({ ...KEYED, tools: [TOOL], executor: async () => 'x' })
+        ),
       },
     ] satisfies Site[];
   })(),
@@ -557,28 +633,30 @@ export const SITES: Site[] = [
     [
       // `/vertex-openai` adds reasoning tokens that `total_tokens` shows
       // outside `completion_tokens`; the others count `completion_tokens` alone.
-      ['samba', samba, KEYED, null, 'samba'],
-      ['mistral', mistral, KEYED, null, 'mistral'],
+      ['samba', samba, KEYED, null, 'samba', 'api-key'],
+      ['mistral', mistral, KEYED, null, 'mistral', 'api-key'],
       [
         'vertex-openai',
         vertexOpenAI,
         { ...BASE, model: 'google/gemini-3.5-flash' },
         9,
         'gcp.vertex_ai',
+        'google-cloud',
       ],
     ] as const
-  ).flatMap(([name, a, base, reasoningOnlyOutput, spanProvider]): Site[] => {
+  ).flatMap(([name, a, base, reasoningOnlyOutput, spanProvider, route]): Site[] => {
     const common = {
       adapter: `/${name}`,
       shape: COMPAT_SHAPE,
       spanProvider,
       usageProvider: name,
+      route,
       toleratesNoUsage: true,
       reasoningOnlyOutput,
-      answer: (r: Reply) => {
-        chatCompletionsCreate.mockResolvedValue(completionReply(withUsage(COMPAT_SHAPE, r)));
-      },
+      answer: (r: Reply) =>
+        once(chatCompletionsCreate, completionReply(withUsage(COMPAT_SHAPE, r)), 'promise'),
     };
+    const one: Expected = [[chatCompletionsCreate, 1]];
     return [
       {
         ...common,
@@ -590,7 +668,7 @@ export const SITES: Site[] = [
         emptyMessage: `${name}.chat: response had no text content (finishReason=length)`,
         scope: `${name}.chat`,
         providerRequestId: ID.completion,
-        invoke: () => a.chat(base),
+        invoke: counted(`${name}.chat`, one, () => a.chat(base)),
       },
       {
         ...common,
@@ -598,14 +676,18 @@ export const SITES: Site[] = [
         call: 'chatWithTools',
         cutOff: COMPAT_CUT_OFF,
         scope: `${name}.chatWithTools`,
-        invoke: () => a.chatWithTools({ ...base, tools: [TOOL] }),
+        invoke: counted(`${name}.chatWithTools`, one, () =>
+          a.chatWithTools({ ...base, tools: [TOOL] })
+        ),
       },
       {
         ...common,
         site: `${name}.chatWithToolLoop`,
         call: 'chatWithToolLoop',
         scope: `${name}.chatWithToolLoop`,
-        invoke: () => a.chatWithToolLoop({ ...base, tools: [TOOL], executor: async () => 'x' }),
+        invoke: counted(`${name}.chatWithToolLoop`, one, () =>
+          a.chatWithToolLoop({ ...base, tools: [TOOL], executor: async () => 'x' })
+        ),
       },
     ];
   }),
