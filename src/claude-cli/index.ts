@@ -19,6 +19,9 @@
  * substrate imports and calls it directly, chosen deliberately, never
  * resolved by policy.
  *
+ * `ChatOptions.maxRetries` is accepted and ignored: this adapter makes no
+ * retries.
+ *
  * ══════════════════════════════════════════════════════════════════════
  * SECURITY CORRECTION (0.26.3) — READ THIS BEFORE TOUCHING THE FLAG LIST.
  * ══════════════════════════════════════════════════════════════════════

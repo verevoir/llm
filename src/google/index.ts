@@ -9,6 +9,9 @@
  * materialiser-style paths (review-repo, doc-piece, conversation-doc)
  * use just this. `chatWithTools()` and `chatWithToolLoop()` follow in
  * a subsequent release.
+ *
+ * `ChatOptions.maxRetries` is accepted and ignored: this adapter has a retry
+ * loop of its own, not the shared policy's.
  */
 
 import { GoogleGenAI } from '@google/genai';

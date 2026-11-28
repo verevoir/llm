@@ -20,6 +20,11 @@
  * site can fail alone, as the Anthropic suite adds a stream that fails
  * part-way with a retried error, which is sent again.
  *
+ * `maxRetriesRows` is a third set, for the suites whose SDK is a fake client
+ * and not the real one over `fetch`: it counts the calls of that fake client
+ * (`CountedSite.sent`), and checks that a call's `maxRetries` reaches the
+ * policy from that call site.
+ *
  * Every count the rows make holds only if the policy allows a retry: over a
  * policy that allows none, each site gets one failing test naming that cause
  * in place of its rows.
@@ -104,6 +109,7 @@ export function isolateEnv(names: readonly string[]): void {
 
 export type Extra = {
   apiKey?: string;
+  maxRetries?: number;
   onRetry?: (info: ChatRetryInfo) => Promise<void>;
   abortSignal?: AbortSignal;
 };
@@ -359,6 +365,88 @@ export function pathRows(
     RETRY_BACKOFFS_MS.map((_, i) => i)
   );
   itSendsNothingWhenAborted(site);
+}
+
+/** A call site whose SDK is a fake client: the driver counts that client's
+ * requests through `sent`. */
+export interface CountedSite {
+  call: Call;
+  key: Extra;
+  /** Make every request of the fake client reject with `error`. */
+  failEveryTime(error: unknown): void;
+  /** How many requests the fake client has been sent. */
+  sent(): number;
+}
+
+/** A request timeout, as the SDKs name it: the policy tells it by class name. */
+class APIConnectionTimeoutError extends Error {}
+
+const MAX_RETRIES_MESSAGE = `maxRetries must be a whole number from 0 to ${RETRIES}`;
+
+const refusedWith429 = (): Error => Object.assign(new Error('refused'), { status: 429 });
+
+/** The rows that check a call's `maxRetries` at one call site of a fake
+ * client. The suite must run on fake timers. */
+export function maxRetriesRows(site: CountedSite): void {
+  if (!aRetryIsAllowed()) return;
+  const rowsOf = (retries: ChatRetryInfo[]) =>
+    retries.map((r) => [r.attempt, r.maxAttempts, r.delayMs]);
+
+  it('with maxRetries 2, sends a request refused with a 429 every time three times, waiting 5000 then 30000 ms', async () => {
+    site.failEveryTime(refusedWith429());
+
+    const { resolved, error, retries } = await run(site.call, { ...site.key, maxRetries: 2 });
+
+    expect(resolved).toBe(false);
+    expect(statusOf(error)).toBe(429);
+    expect(site.sent()).toBe(3);
+    expect(rowsOf(retries)).toEqual(RETRY_BACKOFFS_MS.slice(0, 2).map((ms, i) => [i + 1, 2, ms]));
+  });
+
+  it('with maxRetries 0, sends a refused request once and onRetry is not called', async () => {
+    site.failEveryTime(refusedWith429());
+
+    const { resolved, retries } = await run(site.call, { ...site.key, maxRetries: 0 });
+
+    expect(resolved).toBe(false);
+    expect(site.sent()).toBe(1);
+    expect(retries).toEqual([]);
+  });
+
+  it('with maxRetries 1, sends a request that times out every time twice, with no wait', async () => {
+    site.failEveryTime(new APIConnectionTimeoutError('timed out'));
+
+    const { resolved, error, retries } = await run(site.call, { ...site.key, maxRetries: 1 });
+
+    expect(resolved).toBe(false);
+    expect(classOf(error)).toBe('APIConnectionTimeoutError');
+    expect(site.sent()).toBe(2);
+    expect(rowsOf(retries)).toEqual([[1, 1, 0]]);
+  });
+
+  it.each([-1, RETRIES + 1, 1.5, NaN])(
+    'refuses maxRetries %s with a RangeError naming the option, and sends nothing',
+    async (maxRetries) => {
+      site.failEveryTime(refusedWith429());
+
+      const { resolved, error, retries } = await run(site.call, { ...site.key, maxRetries });
+
+      expect(resolved).toBe(false);
+      expect(error).toBeInstanceOf(RangeError);
+      expect((error as Error).message).toBe(MAX_RETRIES_MESSAGE);
+      expect(site.sent()).toBe(0);
+      expect(retries).toEqual([]);
+    }
+  );
+
+  it('with maxRetries left out, sends a 429 every time 1 + RETRY_BACKOFFS_MS.length times', async () => {
+    site.failEveryTime(refusedWith429());
+
+    const { retries } = await run(site.call, site.key);
+
+    expect(site.sent()).toBe(1 + RETRIES);
+    expect(rowsOf(retries)).toEqual(RETRY_BACKOFFS_MS.map((ms, i) => [i + 1, RETRIES, ms]));
+  });
 }
 
 /** The rows that catch what one site can get wrong on its own. `retried` adds

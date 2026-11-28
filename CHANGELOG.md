@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+**`ChatOptions.maxRetries` lets a call ask for fewer retries of a failed request**, a whole number from 0 to 3 (the length of the policy's list of waits), and 3 when left out.
+
+- **Waits and the timeout cap.** N retries are made after the first N waits of the list: `maxRetries: 2` waits 5 seconds, then 30. The retries made after a request timeout are capped by the same figure, so a call never makes more of them than it has retries.
+- **`onRetry`'s `maxAttempts`** is the call's `maxRetries`, 3 when not given.
+- **Refusal.** Any other value (below 0, above 3, not a whole number, `NaN`) is refused before anything is sent, with a `RangeError` whose message is `maxRetries must be a whole number from 0 to 3`. The message does not include the value. It is not clamped.
+- **Honoured by** `/anthropic`, `/vertex`, `/openai`, `/deepseek`, `/samba`, `/mistral` and `/vertex-openai`, on `chat`, `chatWithTools` and every request of `chatWithToolLoop`, its final call included. It counts the library's retries: the provider SDK's own `maxRetries` stays 0 on every client the library builds.
+- **`/google` and `/claude-cli`** accept it and ignore it: `/google` keeps its own retry loop, and `/claude-cli` makes no retries.
+- **A call that leaves it out** is retried as before.
+- **Tests.** `maxRetriesRows` in `src/test-support/fetch-driver.ts` counts a fake client's requests and holds the option at one call site each of the shared Anthropic adapter, the OpenAI-compatible factory, `/openai` and `/deepseek`; the tool-loop and tool-call shapes are held in `src/anthropic/chatWithToolLoop.test.ts` and `src/openai-compat.tools.test.ts`; `src/retry-policy.test.ts` holds the validation and the bounds for each figure of N.
+
 ## [0.49.0] — 2026-11-28
 
 **`ChatOptions.stream: false` asks `@verevoir/llm/anthropic` and `/vertex` for the reply as one whole response instead of a stream**, for a proxy or transport that does not carry server-sent events. The default is `true`: a caller who does not set it gets a stream, with the differences listed under "A call that does not set `stream`" below.

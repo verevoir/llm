@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { maxRetriesRows } from '../test-support/fetch-driver.js';
 
 // Mock the OpenAI SDK before importing the adapter. DeepSeek speaks the
 // Chat Completions API, so the fake exposes `chat.completions.create`.
@@ -18,6 +19,26 @@ const fakeResponse = (
   finishReason = 'stop',
   usage: Record<string, unknown> = { prompt_tokens: 0, completion_tokens: 0 }
 ) => completion({ content, finishReason, usage });
+
+describe('deepseek.chat — maxRetries', () => {
+  beforeEach(() => {
+    mockCreate.mockReset();
+    mockClientCtor.mockReset();
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  maxRetriesRows({
+    call: async (extra) =>
+      (await chat({ systemPrompt: 's', turns: [{ role: 'user', content: 'q' }], ...extra }))
+        .content,
+    key: { apiKey: 'sk-test' },
+    failEveryTime: (error) => mockCreate.mockRejectedValue(error),
+    sent: () => mockCreate.mock.calls.length,
+  });
+});
 
 describe('deepseek.chat — providerRequestId (#70 honesty fix)', () => {
   beforeEach(() => {
