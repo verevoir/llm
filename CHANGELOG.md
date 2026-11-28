@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.52.0] — 2026-11-28
 
 **`ChatOptions.maxRetries` lets a call ask for fewer retries of a failed request**, a whole number from 0 to 3 (the length of the policy's list of waits), and 3 when left out.
 
