@@ -20,21 +20,58 @@ const BASE_URL_ENV = 'ANTHROPIC_VERTEX_BASE_URL';
  * Google Cloud credential is looked for. */
 const ACCESS_TOKEN_ENV = 'ANTHROPIC_VERTEX_ACCESS_TOKEN';
 
+/** A character outside printable ASCII: a control character (newline, NUL,
+ * DEL and the rest) or any non-ASCII one. A token holding one is refused. */
+const NOT_PRINTABLE_ASCII = /[^\x20-\x7e]/;
+
 type VertexAuthClient = NonNullable<
   NonNullable<ConstructorParameters<typeof AnthropicVertex>[0]>['authClient']
 >;
+
+/**
+ * The fixed token from the environment: `undefined` when the variable is not
+ * set, so that Google Cloud's credentials flow runs. A value that is blank, or
+ * that holds a character outside printable ASCII, is refused with a plain error
+ * that names the variable and never the value.
+ */
+function readAccessToken(): string | undefined {
+  const raw = process.env[ACCESS_TOKEN_ENV];
+  if (raw === undefined) return undefined;
+  const token = raw.trim();
+  if (!token) {
+    throw new Error(`${ACCESS_TOKEN_ENV} is set but blank: give it a token, or unset it.`);
+  }
+  if (NOT_PRINTABLE_ASCII.test(token)) {
+    throw new Error(
+      `${ACCESS_TOKEN_ENV} holds a character outside printable ASCII, which a header cannot carry.`
+    );
+  }
+  return token;
+}
 
 /**
  * An auth client that gives every request exactly one header, the bearer
  * token. The Vertex SDK reads two things from its `authClient`:
  * `googleAuthHeaders = await authClient.getRequestHeaders();` and
  * `authClient.projectId ?? googleAuthHeaders.get('x-goog-user-project')`, which
- * it uses only when no project was given; here one always is. The token is held
- * in the closure, not on the object, so serialising the object never shows it.
+ * it uses only when no project was given; here one always is.
+ *
+ * The header is built once, here, before the client: a failure to build it is
+ * replaced by a plain error with no cause, so the platform's message, which
+ * quotes the value, is never thrown. Each request gets a copy of that header,
+ * and copying a built header cannot fail. The token is held in that header, in
+ * this function's closure, and in the kept settings, which compare it; the
+ * returned object holds only the function, so serialising it shows no token.
  */
 function fixedTokenAuth(token: string): VertexAuthClient {
+  const headers = new Headers();
+  try {
+    headers.set('authorization', `Bearer ${token}`);
+  } catch {
+    throw new Error(`${ACCESS_TOKEN_ENV} cannot be sent as a header value.`);
+  }
   return {
-    getRequestHeaders: async () => new Headers({ authorization: `Bearer ${token}` }),
+    getRequestHeaders: async () => new Headers(headers),
   } as unknown as VertexAuthClient;
 }
 
@@ -58,18 +95,20 @@ const sameSettings = (a: Settings, b: Settings): boolean =>
 
 /**
  * The client for a call. Refuses, before anything is built or sent, a per-call
- * API key (this route has none) and a missing project or region, each with a
- * plain error that names the setting and never a value. With
+ * API key (this route has none), a missing project or region, and a fixed token
+ * that is blank or holds a character outside printable ASCII, each with a plain
+ * error that names the setting and never a value. With
  * `ANTHROPIC_VERTEX_ACCESS_TOKEN` set, every request carries that token as its
- * bearer header and no Google Cloud credential is looked for; otherwise
+ * bearer header and no Google Cloud credential is looked for; with it not set,
  * authentication is left wholly to the Vertex SDK: Google Cloud's standard
- * credentials flow. `ANTHROPIC_VERTEX_BASE_URL` is read as the library's other
+ * credentials flow, whose access token goes to whichever address the requests
+ * go to. `ANTHROPIC_VERTEX_BASE_URL` is read as the library's other
  * base-address overrides are, through `resolveBaseUrl`, with no check of its form.
  */
 export const resolveClient: AnthropicTransport['resolveClient'] = (perCallApiKey) => {
   if (perCallApiKey) {
     throw new Error(
-      'Vertex AI takes no API key: it authenticates with Google Cloud credentials. Remove the per-call apiKey.'
+      `Vertex AI takes no API key: it authenticates with Google Cloud credentials, or with ${ACCESS_TOKEN_ENV} when that is set. Remove the per-call apiKey.`
     );
   }
   const projectId = process.env[PROJECT_ENV]?.trim();
@@ -80,9 +119,10 @@ export const resolveClient: AnthropicTransport['resolveClient'] = (perCallApiKey
     projectId,
     region,
     baseURL: resolveBaseUrl(BASE_URL_ENV),
-    accessToken: process.env[ACCESS_TOKEN_ENV]?.trim() || undefined,
+    accessToken: readAccessToken(),
   };
   if (!kept || !sameSettings(kept, settings)) {
+    const authClient = settings.accessToken ? fixedTokenAuth(settings.accessToken) : undefined;
     // maxRetries: 0 turns the SDK's own retries off: the library's retry policy,
     // applied in the shared adapter, is the only retry a request gets.
     const client = new AnthropicVertex({
@@ -90,7 +130,7 @@ export const resolveClient: AnthropicTransport['resolveClient'] = (perCallApiKey
       region,
       maxRetries: 0,
       ...(settings.baseURL ? { baseURL: settings.baseURL } : {}),
-      ...(settings.accessToken ? { authClient: fixedTokenAuth(settings.accessToken) } : {}),
+      ...(authClient ? { authClient } : {}),
     });
     kept = { ...settings, client };
   }

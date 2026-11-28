@@ -2,10 +2,11 @@
 
 ## [0.48.0] — 2026-11-28
 
-**`@verevoir/llm/vertex` can be pointed at another address and given a fixed access token, so that no Google Cloud credential is looked for.** For a caller who sets neither variable nothing changes: the client is built with the options it was built with before this version.
+**`@verevoir/llm/vertex` can be pointed at another address and given a fixed access token, so that no Google Cloud credential is looked for.** For a caller who sets neither variable nothing changes: the client is built with the options it was built with in 0.47.4.
 
-- **`ANTHROPIC_VERTEX_BASE_URL`** is the address requests go to (a gateway, a proxy, a local stand-in), version segment included, as in `https://<region>-aiplatform.googleapis.com/v1`. It is the Vertex SDK's own name, which the library reads and passes as the client's `baseURL`. Like the library's other base-address overrides, its form is not checked.
-- **`ANTHROPIC_VERTEX_ACCESS_TOKEN`** is a fixed bearer token. When it is set, every request carries `Authorization: Bearer <token>` and no other auth header, and Google Cloud's credentials flow is not started. The token appears in no thrown error, log line or span.
+- **`ANTHROPIC_VERTEX_BASE_URL`** is the address requests go to (a gateway, a proxy, a local stand-in), version segment included. It is the Vertex SDK's own name, which the library reads and passes as the client's `baseURL`. Like the library's other base-address overrides, its form is not checked. **With no fixed token set, the Google Cloud access token from the standard credentials flow is sent to this address.**
+- **`ANTHROPIC_VERTEX_ACCESS_TOKEN`** is a fixed bearer token. When it is set, every request carries `Authorization: Bearer <token>` as its only auth header, and Google Cloud's credentials flow is not started. **The library only forwards the token, so it is as long-lived as whoever issued it made it.** Set but blank, or holding a character outside printable ASCII (a newline, a control character), it is refused before any client is built, with a plain error that names the variable and not the value; not set, the credentials flow runs. The token appears in no thrown error, log line or span.
+- **The refusal of a per-call `apiKey`** names both credentials: `Vertex AI takes no API key: it authenticates with Google Cloud credentials, or with ANTHROPIC_VERTEX_ACCESS_TOKEN when that is set. Remove the per-call apiKey.`
 - **Project and region are required with either**, as both are in the path the SDK builds; a stand-in takes any plain value. The kept client is rebuilt when any of project, region, address or token changes. `route` is `'google-cloud'` either way.
 - **The span's `gen_ai.provider.name` is `gcp.vertex_ai` at any address**: it names the home of the wire format, not the address called.
 

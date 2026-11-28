@@ -20,8 +20,9 @@
  * every site answers with the retry alone after a stream that failed part-way.
  *
  * The Vertex client is the real one, built by `./vertex/client.ts` with the
- * options that module gives it. Only its credential is replaced: the module
- * builds the client with no credential option, which sends the SDK to Google
+ * options that module gives it. Only its credential is replaced: with
+ * `ANTHROPIC_VERTEX_ACCESS_TOKEN` not set, as here, the module builds the
+ * client with no credential option, which sends the SDK to Google
  * Cloud's credentials flow, and that flow reaches the network through its own
  * HTTP client, which no fake `fetch` given here would stand in for. So the
  * class is wrapped to add a fake `authClient`, and nothing else.
@@ -263,6 +264,7 @@ isolateEnv([
   'CLAUDE_CODE_OAUTH_TOKEN',
   'ANTHROPIC_VERTEX_PROJECT_ID',
   'ANTHROPIC_VERTEX_BASE_URL',
+  'ANTHROPIC_VERTEX_ACCESS_TOKEN',
   'CLOUD_ML_REGION',
 ]);
 
