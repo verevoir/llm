@@ -56,12 +56,18 @@ const TOOL: ToolDef = {
 
 const BASE: ChatOptions = { systemPrompt: 'sys', turns: [{ role: 'user', content: 'hello' }] };
 
+const BLANK_TOKEN = 'ANTHROPIC_VERTEX_ACCESS_TOKEN is set but blank: give it a token, or unset it.';
+const UNSENDABLE_TOKEN =
+  'ANTHROPIC_VERTEX_ACCESS_TOKEN holds a character outside printable ASCII, which a header cannot carry.';
+
 const ENV = [
   'ANTHROPIC_VERTEX_PROJECT_ID',
   'CLOUD_ML_REGION',
   'CLAUDE_CODE_OAUTH_TOKEN',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_VERTEX_BASE_URL',
+  'ANTHROPIC_VERTEX_ACCESS_TOKEN',
 ];
 const saved: Record<string, string | undefined> = {};
 
@@ -103,7 +109,7 @@ describe('@verevoir/llm/vertex — credentials and addressing', () => {
     const reply = await chat(BASE);
 
     expect(reply.content).toBe('ok');
-    expect(vertexCtor.mock.calls).toEqual([
+    expect(vertexCtor.mock.calls).toStrictEqual([
       [{ projectId: 'proj-a', region: 'region-a', maxRetries: 0 }],
     ]);
     expect(directCtor).not.toHaveBeenCalled();
@@ -146,6 +152,12 @@ describe('@verevoir/llm/vertex — credentials and addressing', () => {
     ],
     ['CLOUD_ML_REGION', undefined, 'No Vertex AI region: set CLOUD_ML_REGION.'],
     ['CLOUD_ML_REGION', '   ', 'No Vertex AI region: set CLOUD_ML_REGION.'],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', '', BLANK_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', ' \t ', BLANK_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', 'tok\nen-value', UNSENDABLE_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', 'tok\x07en-value', UNSENDABLE_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', 'tok\x7fen-value', UNSENDABLE_TOKEN],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', 'tokén-value', UNSENDABLE_TOKEN],
   ])('refuses before any call when %s is %j', async (name, value, message) => {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
@@ -174,7 +186,7 @@ describe('@verevoir/llm/vertex — credentials and addressing', () => {
     );
 
     expect((err as Error).message).toBe(
-      'Vertex AI takes no API key: it authenticates with Google Cloud credentials. Remove the per-call apiKey.'
+      'Vertex AI takes no API key: it authenticates with Google Cloud credentials, or with ANTHROPIC_VERTEX_ACCESS_TOKEN when that is set. Remove the per-call apiKey.'
     );
     expect(vertexCtor).not.toHaveBeenCalled();
     expect(directCtor).not.toHaveBeenCalled();
@@ -210,6 +222,61 @@ describe('@verevoir/llm/vertex — credentials and addressing', () => {
       maxRetries: 0,
     });
     expect(vertexCtor).toHaveBeenCalledTimes(3);
+  });
+
+  it('passes ANTHROPIC_VERTEX_BASE_URL to the client as its base address, trimmed', async () => {
+    process.env.ANTHROPIC_VERTEX_BASE_URL = ' https://gateway.example/v1 ';
+    vertexStream.mockReturnValue(text());
+
+    await chat(BASE);
+
+    expect(vertexCtor.mock.calls).toStrictEqual([
+      [
+        {
+          projectId: 'proj-a',
+          region: 'region-a',
+          maxRetries: 0,
+          baseURL: 'https://gateway.example/v1',
+        },
+      ],
+    ]);
+  });
+
+  it('with ANTHROPIC_VERTEX_ACCESS_TOKEN set, gives the client an authClient whose headers are exactly the bearer header, and no googleAuth', async () => {
+    process.env.ANTHROPIC_VERTEX_ACCESS_TOKEN = ' fixed-token ';
+    vertexStream.mockReturnValue(text());
+
+    const reply = await chat(BASE);
+
+    const [[options]] = vertexCtor.mock.calls;
+    const headers: Headers = await options.authClient.getRequestHeaders();
+    expect({
+      route: reply.usage.route,
+      optionNames: Object.keys(options).sort(),
+      headers: [...headers.entries()],
+    }).toStrictEqual({
+      route: 'google-cloud',
+      optionNames: ['authClient', 'maxRetries', 'projectId', 'region'],
+      headers: [['authorization', 'Bearer fixed-token']],
+    });
+  });
+
+  it.each([
+    ['ANTHROPIC_VERTEX_BASE_URL', 'https://a.example/v1', 'https://b.example/v1'],
+    ['ANTHROPIC_VERTEX_ACCESS_TOKEN', 'token-a', 'token-b'],
+  ])('builds another client when %s changes, and keeps it while it stands', async (name, a, b) => {
+    vertexStream.mockReturnValue(text());
+
+    await chat(BASE);
+    process.env[name] = a;
+    await chat(BASE);
+    await chat(BASE);
+    process.env[name] = b;
+    await chat(BASE);
+    delete process.env[name];
+    await chat(BASE);
+
+    expect(vertexCtor).toHaveBeenCalledTimes(4);
   });
 });
 
