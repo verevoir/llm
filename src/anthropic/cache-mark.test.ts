@@ -265,6 +265,25 @@ describe('anthropic caller-placed cache marks', () => {
     }
   );
 
+  it.each([
+    ['chat', (turns: Turn[]) => chat({ ...base, turns, maxRetries: -1 })],
+    [
+      'chatWithTools',
+      (turns: Turn[]) => chatWithTools({ ...base, tools: [TOOL], turns, maxRetries: -1 }),
+    ],
+    [
+      'chatWithToolLoop',
+      (turns: Turn[]) => chatWithToolLoop({ ...loopOptions, turns, maxRetries: -1 }),
+    ],
+  ])(
+    '%s given a fifth breakpoint and a maxRetries out of range refuses for the breakpoints',
+    async (_name, call) => {
+      const message = await call(markedTurns(4)).catch((e: Error) => e.message);
+
+      expect(message).toBe(refusal(5));
+    }
+  );
+
   it('an unmarked request carries the marks the adapter places by itself, on every call shape', async () => {
     const turns: Turn[] = [{ role: 'user', content: 'q' }];
     const sysBlock = { type: 'text', text: 'sys', cache_control: EPHEMERAL };
