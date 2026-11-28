@@ -584,8 +584,9 @@ differs:
   `inputTokens` is `prompt_tokens` less any cached tokens, and
   `cacheReadInputTokens` is `prompt_tokens_details.cached_tokens` when the
   endpoint reports it. When it reports none (the member is absent or `null`)
-  the count is `0`, as on the other OpenAI-compatible adapters: `TokenUsage`
-  cannot say "not reported". `cacheCreationInputTokens` is always `0`.
+  the count is `0`, as on the other OpenAI-compatible adapters, and this
+  adapter does not set `unreported`, so its absence here means "not
+  examined". `cacheCreationInputTokens` is always `0`.
   Reasoning tokens are counted within `outputTokens`: where the response's
   `total_tokens` equals prompt + completion + reasoning, the endpoint reported
   them apart from `completion_tokens` and they are added; otherwise
@@ -623,6 +624,19 @@ back-compat but `@deprecated` — use `createPriceBook` instead. The
 **direction** field tracks the model-class semantic (`reasoning` /
 `extraction`) so rollups can break down "spent X on reasoning + Y on extraction"
 natively.
+
+**Counts a provider did not report (`TokenUsage.unreported`).** On
+`@verevoir/llm/anthropic` and `@verevoir/llm/vertex`, on every call shape and
+whether the request is streamed or whole, a count the provider's reply left out
+(missing or `null`) is 0 in its number field and named in
+`unreported?: readonly UsageCountName[]`, where `UsageCountName` is
+`'inputTokens' | 'outputTokens' | 'cacheCreationInputTokens' | 'cacheReadInputTokens'`.
+A count reported as 0 is not listed. The list is in that declared order, and the
+member is absent, not `[]`, when all four counts were reported. A summed usage
+(a `chat` continued after a progress-only reply, `chatWithToolLoop`) lists every
+count any call in the sum left out; each call's `onUsage` lists only its own.
+On every other adapter the member is never set, and its absence means "not
+examined". Pricing is unchanged: the number fields are what the price book reads.
 
 **Prompt caching (`ChatOptions.cache`, Anthropic and Vertex only).** `TokenUsage` reports
 cache reads (`cacheReadInputTokens`) and cache writes

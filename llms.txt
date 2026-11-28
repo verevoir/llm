@@ -353,6 +353,17 @@ unmatched model as `unpriced`, never `0`. The older `estimateCostUSD`,
 `RatesTable` / `RateTuple`, `catalogEntryFor`, and `uncoveredModels` are kept
 for back-compat but `@deprecated` — new code should use `createPriceBook`.
 
+`TokenUsage.unreported?: readonly UsageCountName[]` (`UsageCountName` is
+`'inputTokens' | 'outputTokens' | 'cacheCreationInputTokens' | 'cacheReadInputTokens'`,
+a core export) names each count the provider's reply left out (missing or
+`null`); that count's number field is still 0, and a reported 0 is not listed.
+It is in that declared order and absent, not `[]`, when all four were reported.
+A summed usage (`chat` continued after a progress-only reply,
+`chatWithToolLoop`) lists every count any call left out; each call's `onUsage`
+lists only its own. Only `@verevoir/llm/anthropic` and `@verevoir/llm/vertex`
+set it, on every call shape, streamed or whole; elsewhere its absence means
+"not examined". Pricing is unchanged.
+
 `ChatOptions.cache` (`'none' | 'default' | 'prefix'`) controls prompt
 caching per call. Only `@verevoir/llm/anthropic` and `@verevoir/llm/vertex` act
 on it (`chat`, `chatWithTools`, every `chatWithToolLoop` call); every other adapter accepts
