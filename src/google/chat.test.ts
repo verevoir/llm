@@ -18,13 +18,7 @@ import {
   geminiReply,
 } from '../test-support/google-genai.js';
 import { chat, chatWithTools, chatWithToolLoop } from './index.js';
-import {
-  classifyLlmError,
-  EmptyResponseError,
-  setModelSpanSink,
-  type ModelSpan,
-  type TokenUsage,
-} from '../index.js';
+import { setModelSpanSink, type ModelSpan, type TokenUsage } from '../index.js';
 
 // One tracer for the file: OpenTelemetry takes a global provider only once.
 const exporter = new InMemorySpanExporter();
@@ -49,30 +43,6 @@ describe('google.chat', () => {
   beforeEach(() => {
     mockGenerateContent.mockReset();
     mockClientCtor.mockReset();
-  });
-
-  afterEach(() => setModelSpanSink(null));
-
-  it('emits a model span to the registered sink with scope google.chat', async () => {
-    mockGenerateContent.mockResolvedValue(
-      fakeResponse('reply', 'STOP', { promptTokenCount: 12, candidatesTokenCount: 8 })
-    );
-    const spans: ModelSpan[] = [];
-    setModelSpanSink((s) => spans.push(s));
-
-    await chat({
-      systemPrompt: 'sys',
-      turns: [{ role: 'user', content: 'q' }],
-      apiKey: 'sk-test',
-    });
-
-    expect(spans).toHaveLength(1);
-    expect(spans[0]).toMatchObject({
-      scope: 'google.chat',
-      provider: 'google',
-      inputTokens: 12,
-      outputTokens: 8,
-    });
   });
 
   it('returns the model text + usage from a single-shot call', async () => {
@@ -164,34 +134,6 @@ describe('google.chat', () => {
     expect(usage.cacheReadInputTokens).toBe(30);
   });
 
-  it('throws when the response has no text content', async () => {
-    mockGenerateContent.mockResolvedValue(fakeResponse('', 'SAFETY'));
-
-    await expect(
-      chat({
-        systemPrompt: 'sys',
-        turns: [{ role: 'user', content: 'q' }],
-        apiKey: 'sk-test',
-      })
-    ).rejects.toThrow(/no text content.*SAFETY/);
-  });
-
-  it('that empty-response error keeps its message and name, and is recognisable without reading either', async () => {
-    mockGenerateContent.mockResolvedValue(fakeResponse('', 'SAFETY'));
-
-    const rejection = await chat({
-      systemPrompt: 'sys',
-      turns: [{ role: 'user', content: 'q' }],
-      apiKey: 'sk-test',
-    }).catch((e: unknown) => e);
-    expect(rejection).toBeInstanceOf(EmptyResponseError);
-    expect((rejection as Error).name).toBe('Error');
-    expect((rejection as Error).message).toBe(
-      'google.chat: response had no text content (finish_reason=SAFETY)'
-    );
-    expect(classifyLlmError(rejection)).toEqual({ kind: 'empty-response', retryable: false });
-  });
-
   it('throws the abort reason when the signal is already aborted', async () => {
     const controller = new AbortController();
     const reason = new Error('budget exceeded before call');
@@ -238,45 +180,6 @@ describe('google.chat', () => {
     expect(result.content).toBe('finally');
     expect(mockGenerateContent).toHaveBeenCalledTimes(2);
   });
-});
-
-// `promptTokenCount` includes the cached content (src/otel.ts's header). Both of
-// this adapter's spans: chat()'s, and the one chatWithTools and chatWithToolLoop share.
-describe('google — the span input with cached content', () => {
-  beforeEach(() => {
-    mockGenerateContent.mockReset();
-    exporter.reset();
-  });
-
-  const BASE = { systemPrompt: 's', turns: [{ role: 'user' as const, content: 'q' }], apiKey: 'k' };
-  const TOOL = {
-    name: 'record',
-    description: 'record a thing',
-    input_schema: { type: 'object' as const, properties: {} },
-  };
-
-  it.each([
-    { site: 'chat', run: () => chat(BASE) },
-    { site: 'chatWithTools', run: () => chatWithTools({ ...BASE, tools: [TOOL] }) },
-  ])(
-    '$site: is promptTokenCount as given, the cached content under the cache-read attribute',
-    async ({ run }) => {
-      mockGenerateContent.mockResolvedValueOnce(
-        fakeResponse('ok', 'STOP', {
-          promptTokenCount: 1000,
-          candidatesTokenCount: 50,
-          cachedContentTokenCount: 800,
-        })
-      );
-
-      await run();
-
-      const spans = exporter.getFinishedSpans();
-      expect(spans).toHaveLength(1);
-      expect(spans[0].attributes['gen_ai.usage.input_tokens']).toBe(1000);
-      expect(spans[0].attributes['gen_ai.usage.cache_read.input_tokens']).toBe(800);
-    }
-  );
 });
 
 // The span names the endpoint the client calls; the returned usage and the

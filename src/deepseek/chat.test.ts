@@ -1,10 +1,4 @@
-import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
-import { trace } from '@opentelemetry/api';
-import {
-  BasicTracerProvider,
-  InMemorySpanExporter,
-  SimpleSpanProcessor,
-} from '@opentelemetry/sdk-trace-base';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Mock the OpenAI SDK before importing the adapter. DeepSeek speaks the
 // Chat Completions API, so the fake exposes `chat.completions.create`.
@@ -16,15 +10,7 @@ import {
   completion,
 } from '../test-support/openai-sdk.js';
 import { chat } from './index.js';
-import {
-  classifyLlmError,
-  EmptyResponseError,
-  setModelSpanSink,
-  UnsupportedContentBlockError,
-  type ContentBlock,
-  type ModelSpan,
-  type TokenUsage,
-} from '../index.js';
+import { UnsupportedContentBlockError, type ContentBlock, type TokenUsage } from '../index.js';
 
 /** A text reply: no `tool_calls`, finishing on `stop` with no tokens unless given. */
 const fakeResponse = (
@@ -72,30 +58,6 @@ describe('deepseek.chat', () => {
   beforeEach(() => {
     mockCreate.mockReset();
     mockClientCtor.mockReset();
-  });
-
-  afterEach(() => setModelSpanSink(null));
-
-  it('emits a model span to the registered sink with scope deepseek.chat', async () => {
-    mockCreate.mockResolvedValue(
-      fakeResponse('reply', 'stop', { prompt_tokens: 12, completion_tokens: 8 })
-    );
-    const spans: ModelSpan[] = [];
-    setModelSpanSink((s) => spans.push(s));
-
-    await chat({
-      systemPrompt: 'sys',
-      turns: [{ role: 'user', content: 'q' }],
-      apiKey: 'sk-test',
-    });
-
-    expect(spans).toHaveLength(1);
-    expect(spans[0]).toMatchObject({
-      scope: 'deepseek.chat',
-      provider: 'deepseek',
-      inputTokens: 12,
-      outputTokens: 8,
-    });
   });
 
   it('returns the model text + usage from a single-shot call', async () => {
@@ -203,34 +165,6 @@ describe('deepseek.chat', () => {
     expect(usage.cacheReadInputTokens).toBe(30);
   });
 
-  it('throws when the response has no text content', async () => {
-    mockCreate.mockResolvedValue(fakeResponse('', 'length'));
-
-    await expect(
-      chat({
-        systemPrompt: 'sys',
-        turns: [{ role: 'user', content: 'q' }],
-        apiKey: 'sk-test',
-      })
-    ).rejects.toThrow(/no text content.*length/);
-  });
-
-  it('that empty-response error keeps its message and name, and is recognisable without reading either', async () => {
-    mockCreate.mockResolvedValue(fakeResponse('', 'length'));
-
-    const rejection = await chat({
-      systemPrompt: 'sys',
-      turns: [{ role: 'user', content: 'q' }],
-      apiKey: 'sk-test',
-    }).catch((e: unknown) => e);
-    expect(rejection).toBeInstanceOf(EmptyResponseError);
-    expect((rejection as Error).name).toBe('Error');
-    expect((rejection as Error).message).toBe(
-      'deepseek.chat: response had no text content (finishReason=length)'
-    );
-    expect(classifyLlmError(rejection)).toEqual({ kind: 'empty-response', retryable: false });
-  });
-
   it('throws the abort reason when the signal is already aborted', async () => {
     const controller = new AbortController();
     const reason = new Error('budget exceeded before call');
@@ -277,45 +211,5 @@ describe('deepseek.chat', () => {
     }
     // Thrown before the SDK is ever called — not a provider-side rejection.
     expect(mockCreate).not.toHaveBeenCalled();
-  });
-});
-
-// `prompt_tokens` is hits + misses, every input token (src/otel.ts's header).
-describe('deepseek.chat — the span input with a cache hit', () => {
-  let exporter: InMemorySpanExporter;
-  let provider: BasicTracerProvider;
-
-  beforeAll(() => {
-    exporter = new InMemorySpanExporter();
-    provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
-    trace.setGlobalTracerProvider(provider);
-  });
-
-  afterAll(async () => {
-    await provider.shutdown();
-  });
-
-  beforeEach(() => {
-    mockCreate.mockReset();
-    exporter.reset();
-  });
-
-  it('is prompt_tokens as given, the cache hits under the cache-read attribute', async () => {
-    mockCreate.mockResolvedValueOnce({
-      choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
-      usage: {
-        prompt_tokens: 1000,
-        prompt_cache_hit_tokens: 800,
-        prompt_cache_miss_tokens: 200,
-        completion_tokens: 50,
-      },
-    });
-
-    await chat({ systemPrompt: 's', turns: [{ role: 'user', content: 'q' }], apiKey: 'sk-test' });
-
-    const spans = exporter.getFinishedSpans();
-    expect(spans).toHaveLength(1);
-    expect(spans[0].attributes['gen_ai.usage.input_tokens']).toBe(1000);
-    expect(spans[0].attributes['gen_ai.usage.cache_read.input_tokens']).toBe(800);
   });
 });

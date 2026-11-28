@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.48.1] — 2026-11-28
+
+**`span-usage` and `stop-kind` drive one table of every site an adapter answers a call at, and the facts it holds are asserted there once.** Only tests and `src/test-support/` change: the package's code is the same as 0.48.0's; its version and changelog are not.
+
+- **One table of sites.** `src/test-support/sites.ts` holds each site's call, the reply it is answered with, and the columns each suite reads, which its `Site` type names; `src/test-support/claude-session.ts` fakes `/claude-cli`'s session module for the held-session sites. Both are left out of the build.
+- **One reply per provider call.** A site's `answer` scripts a reply for each provider call the site makes, and its `invoke` rejects, naming the site, when a fake was called any other number of times.
+- **New columns, on every site:** the model-span sink's one span, with its `scope`, its `route` and the call's input and output counts; the returned `providerRequestId`; and, on each `chat` that rejects a reply with no text, the `EmptyResponseError`'s message, its `name` and how `classifyLlmError` reads it.
+- **Removed, each fact held by a row of the table:** the sink tests of `deepseek/chat`, `openai/chat`, `google/chat`, `claude-cli/chat`, `google/index.tools`'s `chatWithTools` and `samba/chat`'s `chat` and `chatWithTools`, held by the sink-span and provider rows; "throws when the response has no text content" and "that empty-response error keeps its message and name" in `deepseek/chat`, `openai/chat` and `google/chat`, held by the empty-response rows; and the "span input with a cache hit / cached tokens / cached content" blocks of those three files, held by the usage-attribute rows.
+- **Kept:** "returns the model text + usage" in those three files, which alone hold the returned usage's `route`, the text, or the reasoning model id; "captures … into cacheReadInputTokens" in `deepseek/chat` and `openai/chat`, which alone hold that `onUsage` is called; and the tool-loop span tests of `samba/chat` and `google/index.tools`, which alone hold one sink span per model call of a two-call loop, the `/google` one also that each span carries its own call's counts.
+- **One model table over adapters.** `src/adapter-models.test.ts` replaces the `index.test.ts` model tables of `/deepseek`, `/google`, `/mistral`, `/openai` and `/samba`, with every row each held: provider id, base URL, class map, a two-number rate tuple per model, labels and families.
+
 ## [0.48.0] — 2026-11-28
 
 **`@verevoir/llm/vertex` can be pointed at another address and given a fixed access token, so that no Google Cloud credential is looked for.** For a caller who sets neither variable nothing changes: the client is built with the options it was built with in 0.47.4.
