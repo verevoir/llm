@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.47.5] — 2026-11-28
 
 **`span-usage` and `stop-kind` drive one table of every site an adapter answers a call at, and the facts it holds are asserted there once.** Only tests and `src/test-support/` change: the package's code is the same as 0.47.4's; its version and changelog are not.
 
