@@ -5,15 +5,16 @@
  * `fetch`, with the real SDK client in between (the real `Anthropic`, and the
  * real `AnthropicVertex`), so a retry the SDK made on its own would be counted
  * too. (The adapters' other tests replace the SDK's `messages.stream`, and so
- * cannot see what the SDK does beneath it.) Every request these adapters make
- * is streamed: `chat`, `chatWithTools` and `chatWithToolLoop` all go through
- * `messages.stream`, so there is no call shape that is not. No network; every
+ * cannot see what the SDK does beneath it.) Every request here is streamed:
+ * with no `stream` option, `chat`, `chatWithTools` and `chatWithToolLoop` all
+ * go through `messages.stream`. A request sent whole (`stream: false`) is in
+ * `./anthropic-sdk-whole-request.test.ts`. No network; every
  * wait, the SDK's request timeout included, runs on fake timers.
  *
  * Two SDK paths are here: the direct `Anthropic` client and `AnthropicVertex`.
  * The full-row site of each, marked by `fullRows` on its route, runs every row
  * of the shared driver, all the stream failures with them: every call shape
- * consumes its stream through one function (`callStreamed` in
+ * consumes its stream through one function (`sendRequest` in
  * `./anthropic/adapter.ts`), so a stream failure is classified per path. Every
  * other credential route and call shape runs the rows a site can break on its
  * own, with a stream that fails part-way with a retried error among them, and

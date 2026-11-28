@@ -5,9 +5,12 @@
  *
  * The fake client records its constructor options in `vertexCtor` and
  * answers `messages.stream` with `vertexStream` and `messages.create` with
- * `vertexCreate`. Its `DEFAULT_TIMEOUT` is the real Anthropic SDK's, which the
- * real client inherits. Its replies are built with the builders of
- * `anthropic-sdk.ts`, as the two clients share one Messages API.
+ * `vertexCreate`. Its `DEFAULT_TIMEOUT` is the real Anthropic SDK's
+ * `BaseAnthropic.DEFAULT_TIMEOUT`, which the real client inherits
+ * (`export class AnthropicVertex extends BaseAnthropic {`); only `src/vertex`
+ * may name the Vertex SDK, so the real class's own value is checked in
+ * `../anthropic-sdk-whole-request.test.ts`. Its replies are built with the
+ * builders of `anthropic-sdk.ts`, as the two clients share one Messages API.
  *
  * The build leaves this directory out (`tsconfig.build.json`), so nothing here
  * is published.

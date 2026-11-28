@@ -5,6 +5,7 @@ vi.mock('@anthropic-ai/sdk', () => import('../test-support/anthropic-sdk.js'));
 import Anthropic, {
   APIConnectionTimeoutError,
   anthropicCreate as mockCreate,
+  anthropicCtor as mockCtor,
   anthropicStream as mockStream,
   messageOf,
   streamOf,
@@ -13,6 +14,8 @@ import Anthropic, {
 } from '../test-support/anthropic-sdk.js';
 import { spanExporter } from '../test-support/spans.js';
 import { chat, chatWithToolLoop, chatWithTools } from './index.js';
+import { resetClientStateForTests } from './client.js';
+import { MAX_WHOLE_REQUEST_TIMEOUT_MS } from './adapter.js';
 import { ATTR_VEREVOIR_PROVIDER_REQUEST_ID } from '../otel.js';
 import { TIMEOUT_RETRIES } from '../retry-policy.js';
 import { classifyLlmError, type ChatOptions, type ChatRetryInfo, type ToolDef } from '../index.js';
@@ -126,15 +129,26 @@ describe('a request sent whole (ChatOptions.stream)', () => {
     expect(mockCreate.mock.calls[0][1]).toEqual({ timeout: Anthropic.DEFAULT_TIMEOUT });
   });
 
-  it('with wholeRequestTimeoutMs, passes exactly that timeout', async () => {
-    mockCreate.mockResolvedValue(textReply('ok'));
+  it.each([1, 1_234_567, MAX_WHOLE_REQUEST_TIMEOUT_MS])(
+    'with a wholeRequestTimeoutMs of %s, passes exactly that timeout',
+    async (wholeRequestTimeoutMs) => {
+      mockCreate.mockResolvedValue(textReply('ok'));
 
-    await chat({ ...BASE, stream: false, wholeRequestTimeoutMs: 1_234_567 });
+      await chat({ ...BASE, stream: false, wholeRequestTimeoutMs });
 
-    expect(mockCreate.mock.calls[0][1]).toEqual({ timeout: 1_234_567 });
-  });
+      expect(mockCreate.mock.calls[0][1]).toEqual({ timeout: wholeRequestTimeoutMs });
+    }
+  );
 
-  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '60000' as unknown as number])(
+  it.each([
+    0,
+    -1,
+    1.5,
+    MAX_WHOLE_REQUEST_TIMEOUT_MS + 1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    '60000' as unknown as number,
+  ])(
     'refuses a wholeRequestTimeoutMs of %s before sending a request',
     async (wholeRequestTimeoutMs) => {
       const outcome = await outcomeOf(chat({ ...BASE, stream: false, wholeRequestTimeoutMs }));
@@ -144,14 +158,46 @@ describe('a request sent whole (ChatOptions.stream)', () => {
         create: mockCreate.mock.calls.length,
         stream: mockStream.mock.calls.length,
       }).toEqual({
-        outcome: expect.stringMatching(/^ChatOptions\.wholeRequestTimeoutMs must be a positive/),
+        outcome: `ChatOptions.wholeRequestTimeoutMs must be a whole number of milliseconds from 1 to ${MAX_WHOLE_REQUEST_TIMEOUT_MS}; got ${String(wholeRequestTimeoutMs)}`,
         create: 0,
         stream: 0,
       });
     }
   );
 
-  it('sends a whole request that never answers again at once, 1 + TIMEOUT_RETRIES times, then fails as a timeout', async () => {
+  it.each(['false', 0, null] as unknown as boolean[])(
+    'refuses a stream of %s before sending a request',
+    async (stream) => {
+      const outcome = await outcomeOf(chat({ ...BASE, stream }));
+
+      expect({
+        outcome,
+        create: mockCreate.mock.calls.length,
+        stream: mockStream.mock.calls.length,
+      }).toEqual({
+        outcome: `ChatOptions.stream must be a boolean; got ${String(stream)}`,
+        create: 0,
+        stream: 0,
+      });
+    }
+  );
+
+  it.each([undefined, true])(
+    'with stream %s, streams and returns though wholeRequestTimeoutMs is 0, and gives the stream no timeout',
+    async (stream) => {
+      mockStream.mockReturnValue(streamOf(textReply('streamed')));
+
+      const reply = await chat({ ...BASE, stream, wholeRequestTimeoutMs: 0 });
+
+      expect({
+        content: reply.content,
+        streamArgs: mockStream.mock.calls.map((args) => args.length),
+        create: mockCreate.mock.calls.length,
+      }).toEqual({ content: 'streamed', streamArgs: [1], create: 0 });
+    }
+  );
+
+  it('sends a whole request that times out again at once, 1 + TIMEOUT_RETRIES times, then fails as a timeout', async () => {
     mockCreate.mockRejectedValue(new APIConnectionTimeoutError());
     const onRetry = vi.fn(async (_info: ChatRetryInfo) => {});
 
@@ -186,16 +232,26 @@ describe('a request sent whole (ChatOptions.stream)', () => {
     }).toEqual({ error: reason, create: 1, retries: 0 });
   });
 
-  it("reports a whole reply's request-id header as providerRequestId, on the usage and the span", async () => {
-    mockCreate.mockResolvedValue(withRequestId({ ...textReply('ok'), id: 'msg_1' }, 'req_1'));
+  it.each([
+    ['whole', 'req_1', 'req_1'],
+    ['whole', undefined, 'msg_1'],
+    ['streamed', 'req_1', 'req_1'],
+    ['streamed', undefined, 'msg_1'],
+  ] as const)(
+    'reports a %s reply with request-id header %s as providerRequestId %s, on the usage and the span',
+    async (path, requestId, expected) => {
+      const message = { ...textReply('ok'), id: 'msg_1' };
+      mockCreate.mockResolvedValue(requestId ? withRequestId(message, requestId) : message);
+      mockStream.mockReturnValue(streamOf(message, requestId));
 
-    const reply = await chat({ ...BASE, stream: false });
+      const reply = await chat({ ...BASE, stream: path === 'streamed' });
 
-    expect({
-      usage: reply.usage.providerRequestId,
-      span: spanExporter.getFinishedSpans()[0].attributes[ATTR_VEREVOIR_PROVIDER_REQUEST_ID],
-    }).toEqual({ usage: 'req_1', span: 'req_1' });
-  });
+      expect({
+        usage: reply.usage.providerRequestId,
+        span: spanExporter.getFinishedSpans()[0].attributes[ATTR_VEREVOIR_PROVIDER_REQUEST_ID],
+      }).toEqual({ usage: expected, span: expected });
+    }
+  );
 
   it('records the same span for a whole reply as for the same reply streamed, attribute for attribute', async () => {
     const message = messageOf(
@@ -298,5 +354,76 @@ describe('a request sent whole (ChatOptions.stream)', () => {
       [{ percent: 20, message: 'a' }],
       [{ percent: 60, message: 'b' }],
     ]);
+  });
+});
+
+describe('a whole request on the subscription token (ChatOptions.stream)', () => {
+  const KEYS = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'];
+  const saved: Record<string, string | undefined> = {};
+  const OAUTH = { systemPrompt: 's', turns: [{ role: 'user' as const, content: 'q' }] };
+
+  beforeEach(() => {
+    mockCtor.mockReset();
+    for (const k of KEYS) saved[k] = process.env[k];
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'oat-token';
+    process.env.ANTHROPIC_API_KEY = 'sk-fallback';
+    resetClientStateForTests();
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    for (const k of KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    resetClientStateForTests();
+    vi.restoreAllMocks();
+  });
+
+  it('after a 401, sends the rebuilt request whole on the metered-key client', async () => {
+    mockCreate
+      .mockRejectedValueOnce(Object.assign(new Error('unauthorized'), { status: 401 }))
+      .mockResolvedValueOnce(textReply('on the key'));
+
+    const reply = await chat({ ...OAUTH, stream: false });
+
+    const systems = mockCreate.mock.calls.map(
+      ([request]) => (request as { system: { text: string }[] }).system.length
+    );
+    expect({
+      content: reply.content,
+      route: reply.usage.route,
+      clients: mockCtor.mock.calls.map(([opts]) => (opts as { apiKey: unknown }).apiKey),
+      systems,
+      stream: mockStream.mock.calls.length,
+    }).toEqual({
+      content: 'on the key',
+      route: 'api-key',
+      clients: [null, 'sk-fallback'],
+      systems: [2, 1],
+      stream: 0,
+    });
+  });
+
+  it('rejects with an abort reason whose text names a 401 and does not move to the metered key', async () => {
+    mockCreate.mockImplementation(unansweredCreate);
+    const controller = new AbortController();
+    const reason = new Error('401 unauthorized');
+
+    const pending = chat({ ...OAUTH, stream: false, abortSignal: controller.signal });
+    await vi.waitFor(() => expect(mockCreate).toHaveBeenCalled());
+    controller.abort(reason);
+    const error = await pending.catch((err: unknown) => err);
+
+    expect({
+      error,
+      create: mockCreate.mock.calls.length,
+      clients: mockCtor.mock.calls.length,
+    }).toEqual({
+      error: reason,
+      create: 1,
+      clients: 1,
+    });
   });
 });

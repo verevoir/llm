@@ -316,7 +316,7 @@ describe('@verevoir/llm/vertex — a request sent whole', () => {
     });
   });
 
-  it("with no wholeRequestTimeoutMs, passes exactly the Vertex client's SDK default request timeout", async () => {
+  it("with no wholeRequestTimeoutMs, passes exactly the client class's DEFAULT_TIMEOUT, the SDK's BaseAnthropic value", async () => {
     vertexCreate.mockResolvedValue(messageOf([{ type: 'text', text: 'whole' }], 'end_turn'));
 
     await chat({ ...BASE, stream: false });

@@ -75,21 +75,36 @@ for a proxy or transport that does not carry server-sent events. The default,
   is: the same text, tool calls, `stopReason`, `stopKind` and usage, the
   five-minute / one-hour cache-write split included, and the same span.
 - **The timeout.** Each whole request is given `wholeRequestTimeoutMs`, a
-  positive whole number of milliseconds, when the call sets it, and otherwise
-  the SDK's own default request timeout (`DEFAULT_TIMEOUT` of the route's
-  client class, read from the SDK). Any other value is refused, with an error
-  naming the option, before anything is sent. A stream takes no notice of the
-  option. The SDK refuses an unstreamed request whose `max_tokens` it expects
-  to take long only when the call gives no timeout; a whole request always has
-  one, so that refusal is set aside. A reply that may take longer than the
-  default should be streamed or given a longer `wholeRequestTimeoutMs`.
+  whole number of milliseconds from 1 to 2147483647 (the longest a Node timer
+  holds), when the call sets it, and otherwise the SDK's own default request
+  timeout (`DEFAULT_TIMEOUT` of the route's client class, read from the SDK).
+  Any other value is refused, with an error naming the option, before anything
+  is sent; so is a `stream` that is not a boolean. A stream takes no notice of
+  the option: it is not given it, and its value is not read. The SDK's
+  `messages.create` reads the call's own `timeout` first, and refuses an
+  unstreamed request whose `max_tokens` it expects to take longer than ten
+  minutes only when it has none:
+
+  ```ts
+  let timeout = options?.timeout ?? ((this._client as any)._options.timeout as number | null);
+  if (!body.stream && timeout == null) {
+  ```
+
+  A whole request always has one, so that refusal does not happen
+  (`src/anthropic-sdk-whole-request.test.ts` holds this of the real clients). A
+  reply that may take longer than the default should be streamed or given a
+  longer `wholeRequestTimeoutMs`.
+
 - **Retries.** A whole request is retried by the policy below exactly as a
   stream is. One that times out is sent again at once, at most
   `TIMEOUT_RETRIES` times (`src/retry-policy.ts`), so one that is never
-  answered is given up after `1 + TIMEOUT_RETRIES` requests.
+  answered is given up after `1 + TIMEOUT_RETRIES` requests, each run to its
+  timeout.
 - **Abort.** `abortSignal` is handed to the whole request itself: an abort ends
   it in flight, it is not sent again, and the call rejects with the signal's
-  own `reason`. A stream is not handed the signal (see "An abort" below).
+  own `reason`. A stream is not handed the signal (see "An abort" below). An
+  abort's reason never moves a call from a subscription token to the metered
+  key, whatever its text.
 - **`providerRequestId`** is the response's `request-id` header, which the SDK
   gives on a whole response as on a stream; the message id when there is none.
 - **`onProgress`** needs the stream to report live. With `stream: false` it is

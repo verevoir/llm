@@ -209,13 +209,18 @@ does not carry server-sent events. The reply is read as a stream's final
 message is (same text, tool uses, stop reason, usage and span;
 `providerRequestId` is the response's `request-id` header, on either path,
 else the message id). Each such request is given
-`ChatOptions.wholeRequestTimeoutMs` (a positive whole number of milliseconds;
-any other value is refused, naming the option, before anything is sent), else
-the SDK's own default request timeout, `DEFAULT_TIMEOUT` of the route's client
-class. A stream takes no notice of that option. Because a timeout is always
-given, the SDK's own refusal of an unstreamed request it expects to be long is
-set aside: a reply that may outlast the default should be streamed or given a
-longer timeout. A whole request is retried as a stream is (a timed-out one sent
+`ChatOptions.wholeRequestTimeoutMs` (a whole number of milliseconds from 1 to
+2147483647, the longest a Node timer holds; any other value is refused, naming
+the option, before anything is sent, as is a `stream` that is not a boolean),
+else the SDK's own default request timeout, `DEFAULT_TIMEOUT` of the route's
+client class. A stream is not given that option, and its value is not read.
+The SDK's `messages.create` reads the call's own `timeout` first
+(`let timeout = options?.timeout ?? ...`), and refuses an unstreamed request
+whose `max_tokens` it expects to take longer than ten minutes only when it has
+none (`if (!body.stream && timeout == null) {`); a whole request always has
+one, so that refusal does not happen: a reply that may outlast the default
+should be streamed or given a longer timeout. An abort's reason never moves a
+call from a subscription token to the metered key. A whole request is retried as a stream is (a timed-out one sent
 again at once, at most `TIMEOUT_RETRIES` times), and is handed `abortSignal`,
 so an abort ends it in flight with the signal's `reason`. `onProgress` is
 called once the reply has arrived, for each `report_progress` call it holds.
@@ -313,9 +318,9 @@ mix of failures it meets: at most 4 requests, at most 155 seconds of waiting
 in all, at most 3 request timeouts. Each is reached: a request that fails
 every time with a status or a connection failure is given up after 4 requests
 and 155 seconds of waiting, plus the requests' own time; one that is never
-answered runs each request to the SDK's 10-minute timeout (a whole request,
-to its `wholeRequestTimeoutMs` when given) and is given up after 3 requests,
-30 minutes. `onRetry` is called once before each retry
+answered runs each request to the SDK's 10-minute timeout and is given up
+after 3 requests, 30 minutes (a whole request given `wholeRequestTimeoutMs`
+runs each request to that instead: 3 requests, 3 × that timeout). `onRetry` is called once before each retry
 (`attempt` from 1, `maxAttempts` 3, `delayMs` the wait, 0 after a request
 timeout, `reason`).
 An aborted `abortSignal` stops the policy: no request is started once it is

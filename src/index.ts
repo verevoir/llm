@@ -543,23 +543,27 @@ export interface ChatOptions {
    * is. `onProgress` is called once the reply has arrived, once for each
    * `report_progress` call it holds, rather than live.
    *
+   * On `/anthropic` and `/vertex` a value that is not a boolean is refused,
+   * with a plain error naming this option, before anything is sent.
    * `/claude-cli` accepts and ignores it, as it does `maxTokens`. Every
    * other adapter accepts and ignores it too.
    */
   stream?: boolean;
   /**
-   * The timeout of a whole request (`stream: false`), a positive whole number
-   * of milliseconds. Absent, a whole request is given the SDK's own default
-   * request timeout, the `DEFAULT_TIMEOUT` of the route's client class. With
-   * `stream: false`, a value that is not a positive whole number is refused,
-   * with a plain error naming this option, before anything is sent.
+   * The timeout of a whole request (`stream: false`), a whole number of
+   * milliseconds from 1 to 2147483647 (2^31 − 1, the longest a Node timer
+   * holds). Absent, a whole request is given the SDK's own default request
+   * timeout, the `DEFAULT_TIMEOUT` of the route's client class. With
+   * `stream: false`, any other value is refused, with a plain error naming
+   * this option, before anything is sent.
    *
-   * For a whole request only: a stream takes no notice of it. A reply that
-   * may take longer than the default should be streamed or given a longer
-   * timeout here. The SDK refuses an unstreamed request whose `max_tokens` it
-   * expects to take long only when the call gives no timeout; a whole
-   * request is always given one, so that refusal is set aside, which is the
-   * caller's choice when it asks for a whole reply.
+   * For a whole request only: a stream is not given it, and its value is not
+   * read. A reply that may take longer than the default should be streamed or
+   * given a longer timeout here. The SDK's `messages.create` reads the call's
+   * own `timeout` first, and refuses an unstreamed request whose `max_tokens`
+   * it expects to take longer than ten minutes only when the call gives none;
+   * a whole request is always given one, so that refusal does not happen,
+   * which is the caller's choice when it asks for a whole reply.
    *
    * Acted on by `@verevoir/llm/anthropic` and `/vertex`; every other adapter
    * accepts and ignores it.

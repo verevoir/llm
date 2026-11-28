@@ -78,8 +78,9 @@ export const RETRY_BACKOFFS_MS: readonly number[] = [
 /**
  * How many of a call's retries may follow a request that timed out (the SDK's
  * `APIConnectionTimeoutError`): the count of each SDK's own rule. Such a retry
- * is made with no wait: a timeout has already spent the SDK's request timeout
- * (10 minutes by default in both SDKs) without an answer, so a wait adds nothing, and each
+ * is made with no wait: a timeout has already spent the request's timeout (the
+ * SDK's, 10 minutes by default in both SDKs, or the `wholeRequestTimeoutMs` of
+ * a whole Anthropic request) without an answer, so a wait adds nothing, and each
  * retry may spend as long again. The bound this gives every call is stated on
  * {@link callWithRetries}.
  */

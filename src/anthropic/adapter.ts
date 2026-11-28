@@ -107,14 +107,19 @@ const RETRY_LABEL = 'Anthropic';
  * is one whole stream, or one whole response when `options.stream` is `false`,
  * and its result is read only from a request that completed
  * ({@link sendRequest}), so a request that fails part-way contributes nothing
- * to the answer of the retry. A `wholeRequestTimeoutMs` that a whole request
- * would be given and that is not a positive whole number is refused here,
- * before a client is resolved or a request sent.
+ * to the answer of the retry. A `stream` that is not a boolean, and a
+ * `wholeRequestTimeoutMs` that a whole request would be given and that
+ * {@link checkWholeRequestTimeout} refuses, are refused here, before a client
+ * is resolved or a request sent. A stream is not given the timeout, so its
+ * value is not read.
  *
- * When the call fails for good, a transport that has a second credential to
- * move to ({@link AnthropicTransport.switchCredentialAfter} — the direct
- * route's OAuth→API-key fallback, in `./index.ts`) is asked once whether to
- * switch; if it does, the call is made once more. `makeRequest(systemPrefix)`
+ * When the call fails for good and the caller's signal is not aborted, a
+ * transport that has a second credential to move to
+ * ({@link AnthropicTransport.switchCredentialAfter} — the direct route's
+ * OAuth→API-key fallback, in `./index.ts`) is asked once whether to switch; if
+ * it does, the call is made once more. An abort's reason is thrown as it is,
+ * whatever its text, so it never switches the credential.
+ * `makeRequest(systemPrefix)`
  * rebuilds the payload for the client actually used, with the system blocks the
  * transport asks for on that client ({@link AnthropicTransport.systemPrefix}),
  * so the second request is correctly shaped — not the first one replayed
@@ -125,6 +130,7 @@ async function modelCall(
   options: ChatOptions,
   makeRequest: (systemPrefix: readonly SystemTextBlock[]) => Record<string, unknown>
 ): Promise<CallResult & { route: CredentialRoute }> {
+  checkStream(options.stream);
   if (options.stream === false) checkWholeRequestTimeout(options.wholeRequestTimeoutMs);
   const perCallApiKey = options.apiKey ?? null;
   const prefixFor = (resolved: ResolvedClient) => transport.systemPrefix?.(resolved) ?? [];
@@ -141,6 +147,7 @@ async function modelCall(
   try {
     return await attempt(first);
   } catch (err) {
+    if (options.abortSignal?.aborted) throw err;
     if (!transport.switchCredentialAfter?.(first, perCallApiKey, err)) throw err;
     return attempt(transport.resolveClient(perCallApiKey));
   }
@@ -340,13 +347,32 @@ interface CacheCreationBreakdown {
   ephemeral_1h_input_tokens?: number;
 }
 
+/** Throw a plain error, naming the option, unless `stream` is absent or a
+ * boolean. */
+function checkStream(stream: unknown): void {
+  if (stream === undefined || typeof stream === 'boolean') return;
+  throw new Error(`ChatOptions.stream must be a boolean; got ${String(stream)}`);
+}
+
+/** The longest timeout a whole request accepts: the largest delay a Node timer
+ * holds, 2^31 − 1 ms (about 24.8 days). Node runs a timer given more after
+ * 1 ms, and the SDK times a request with one (its `client.ts`):
+ *   const timeout = setTimeout(abort, ms);
+ */
+export const MAX_WHOLE_REQUEST_TIMEOUT_MS = 2_147_483_647;
+
 /** Throw a plain error, naming the option, unless `timeoutMs` is absent or a
- * positive whole number of milliseconds. */
+ * whole number of milliseconds from 1 to {@link MAX_WHOLE_REQUEST_TIMEOUT_MS}. */
 function checkWholeRequestTimeout(timeoutMs: number | undefined): void {
   if (timeoutMs === undefined) return;
-  if (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+  if (
+    typeof timeoutMs !== 'number' ||
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs <= 0 ||
+    timeoutMs > MAX_WHOLE_REQUEST_TIMEOUT_MS
+  ) {
     throw new Error(
-      `ChatOptions.wholeRequestTimeoutMs must be a positive whole number of milliseconds; got ${String(timeoutMs)}`
+      `ChatOptions.wholeRequestTimeoutMs must be a whole number of milliseconds from 1 to ${MAX_WHOLE_REQUEST_TIMEOUT_MS}; got ${String(timeoutMs)}`
     );
   }
 }
@@ -379,7 +405,26 @@ function reportProgress(
  * `options.wholeRequestTimeoutMs`, else the SDK's default request timeout, and
  * the caller's abort signal. On a stream `onProgress` is told of each
  * `report_progress` call as it completes; on a whole response, of each one the
- * response holds, once it has arrived.
+ * response holds, once it has arrived. A stream is given neither the timeout
+ * nor the signal.
+ *
+ * A whole request is always given a timeout because of how the SDK's
+ * `messages.create` (`resources/messages/messages.ts`, `@anthropic-ai/sdk`
+ * 1.8.0) chooses one. It reads the call's own `timeout` option first, and
+ * computes one, refusing a request whose `max_tokens` it expects to take
+ * longer than ten minutes, only when it has none:
+ *
+ *   let timeout = options?.timeout ?? ((this._client as any)._options.timeout as number | null);
+ *   if (!body.stream && timeout == null) {
+ *     const maxNonstreamingTokens = MODEL_NONSTREAMING_TOKENS[body.model] ?? undefined;
+ *
+ * So the SDK's refusal of a long unstreamed request does not happen, on both
+ * routes: `AnthropicVertex` (`@anthropic-ai/vertex-sdk` 1.1.3, `client.ts`)
+ * builds its `messages` from the same class:
+ *
+ *   const resource = new Resources.Messages(client);
+ *
+ * `src/anthropic-sdk-whole-request.test.ts` holds this of the real clients.
  */
 async function sendRequest(
   transport: AnthropicTransport,
@@ -392,9 +437,7 @@ async function sendRequest(
   return withGenAISpan({ provider: transport.spanProvider, requestModel }, async () => {
     if (options.stream === false) {
       const signal = options.abortSignal;
-      // A timeout is always passed: the SDK's `messages.create` computes one, and
-      // refuses a request it expects to be long, only when given none:
-      //   if (!body.stream && timeout == null) {
+      // Always a timeout, so the SDK does not refuse the request as long: see the doc comment.
       const timeout = options.wholeRequestTimeoutMs ?? transport.sdkDefaultTimeoutMs;
       let message: Anthropic.Message & { _request_id?: string | null };
       try {
