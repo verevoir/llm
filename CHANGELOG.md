@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.51.0] — 2026-11-28
 
 **`Turn.cacheMark` lets a caller say which turns end at a cache breakpoint, on `@verevoir/llm/anthropic` and `/vertex`.** A caller who marks nothing sees no change on any call.
 
