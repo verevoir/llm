@@ -638,8 +638,9 @@ await anthropic.chat({ systemPrompt, turns, cache: 'none' }); // write nothing
   provider's five-minute lifetime.
 - `'none'`: no `cache_control` anywhere in the request. For a one-off call
   whose prefix nothing will read again.
-- `'prefix'`: one breakpoint, on the system prompt (which caches the tools and
-  the system prompt together), and never one on the conversation. For a call
+- `'prefix'`: the adapter's own breakpoint is the one on the system prompt (which
+  caches the tools and the system prompt together), and it places none on the
+  conversation; a caller's `Turn.cacheMark` is kept. For a call
   that shares its system prompt with sibling calls, but whose own conversation
   nothing else will read.
 
@@ -659,6 +660,36 @@ is not cached at all, under any value.
 
 It applies to `chat`, `chatWithTools` and every call `chatWithToolLoop` makes.
 Every other adapter accepts the option and ignores it.
+
+**Choosing the breakpoints yourself (`Turn.cacheMark`).** A caller that runs its
+own conversation, one `chatWithTools` call a step, can say which turns end at a
+breakpoint. A turn with `cacheMark: true` is sent with `cache_control` on its
+last block (a string turn becomes one text block):
+
+```ts
+await anthropic.chatWithTools({
+  systemPrompt,
+  tools,
+  turns: [
+    { role: 'user', content: 'first question' },
+    { role: 'assistant', content: 'first answer', cacheMark: true },
+    { role: 'user', content: 'follow-up' },
+  ],
+});
+```
+
+- The lifetime is the one `cache` chooses for the request; a mark has none of its own.
+- When any turn is marked, the adapter adds no conversation mark of its own
+  (a tool loop's, or `chat`'s progress continuation's): the caller's marks stand alone.
+- `cache: 'none'` places no marks, the caller's included. `cache: 'prefix'` stops
+  only the adapter's own marks, so the caller's are kept.
+- A request carries at most four breakpoints, and the system prompt's always
+  counts. A request with more is refused before anything is sent, with a plain
+  error, with the request's own count in place of the 5:
+  `Turn.cacheMark: this request would carry 5 cache breakpoints (system prompt and marked turns); the provider allows at most 4`.
+  A marked turn with an empty block array places nothing and is not counted.
+- It is honoured by `/anthropic` and `/vertex`, and ignored by `/claude-cli` and
+  every other adapter, as `cache` is. A request with no marked turn is built without the member's involvement.
 
 When the provider returns the cache-write split by lifetime,
 `cacheCreationEphemeral5mInputTokens` / `cacheCreationEphemeral1hInputTokens`
