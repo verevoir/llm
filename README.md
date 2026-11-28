@@ -307,8 +307,8 @@ each request of the loop separately):
 4. **Nothing else** is retried, and an abort ends a wait and stops retrying.
 
 - **`maxRetries`** (`ChatOptions.maxRetries`) lets a call ask for fewer retries:
-  a whole number from 0 to 3, and 3 when left out, so a call that does not set
-  it is unchanged. N retries are made after the first N waits (`maxRetries: 2`
+  a whole number from 0 to 3, and 3 when left out, the whole list of waits.
+  N retries are made after the first N waits (`maxRetries: 2`
   waits 5 seconds, then 30), and the retries after a request timeout are capped
   by it too. Any other value (below 0, above 3, not a whole number, `NaN`) is
   refused with a `RangeError` naming the option, before anything is sent. It

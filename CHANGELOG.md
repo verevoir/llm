@@ -6,11 +6,12 @@
 
 - **Waits and the timeout cap.** N retries are made after the first N waits of the list: `maxRetries: 2` waits 5 seconds, then 30. The retries made after a request timeout are capped by the same figure, so a call never makes more of them than it has retries.
 - **`onRetry`'s `maxAttempts`** is the call's `maxRetries`, 3 when not given.
-- **Refusal.** Any other value (below 0, above 3, not a whole number, `NaN`) is refused before anything is sent, with a `RangeError` whose message is `maxRetries must be a whole number from 0 to 3`. The message does not include the value. It is not clamped.
+- **Refusal.** Any other value (below 0, above 3, not a whole number, `NaN`) is refused before anything is sent, with a `RangeError` whose message is `maxRetries must be a whole number from 0 to 3`. The message does not include the value. It is not clamped. On `/anthropic` and `/vertex`, a request that is also over the limit of cache breakpoints is refused for the breakpoints.
 - **Honoured by** `/anthropic`, `/vertex`, `/openai`, `/deepseek`, `/samba`, `/mistral` and `/vertex-openai`, on `chat`, `chatWithTools` and every request of `chatWithToolLoop`, its final call included. It counts the library's retries: the provider SDK's own `maxRetries` stays 0 on every client the library builds.
 - **`/google` and `/claude-cli`** accept it and ignore it: `/google` keeps its own retry loop, and `/claude-cli` makes no retries.
-- **A call that leaves it out** is retried as before.
+- **A call that leaves it out** is given 3, the policy's whole list of waits.
 - **Tests.** `maxRetriesRows` in `src/test-support/fetch-driver.ts` counts a fake client's requests and holds the option at one call site each of the shared Anthropic adapter, the OpenAI-compatible factory, `/openai` and `/deepseek`; the tool-loop and tool-call shapes are held in `src/anthropic/chatWithToolLoop.test.ts` and `src/openai-compat.tools.test.ts`; `src/retry-policy.test.ts` holds the validation and the bounds for each figure of N.
+
 ## [0.51.0] — 2026-11-28
 
 **`Turn.cacheMark` lets a caller say which turns end at a cache breakpoint, on `@verevoir/llm/anthropic` and `/vertex`.** A caller who marks nothing sees no change on any call.
