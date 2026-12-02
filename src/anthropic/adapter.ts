@@ -233,7 +233,7 @@ type WireMessage = { role: string; content: unknown };
  * tool loop: each iteration re-sends a growing message history, so a
  * breakpoint at the end lets the *next* iteration read the prior
  * prefix from cache (~0.1× input cost) instead of reprocessing it at
- * full price. The system breakpoint already caches tools + system;
+ * full price. The system prompt's breakpoint, when a prompt is sent, caches tools + system;
  * this caches the conversation that follows.
  *
  * Used by the tool loop and by `chat`'s progress continuation, never by
@@ -283,18 +283,24 @@ const isCallerMarked = (turn: Turn): boolean => turn.cacheMark === true;
 /**
  * Refuse, before anything is sent, a request that would carry more than
  * {@link MAX_CACHE_BREAKPOINTS} breakpoints. It counts the system prompt's
- * breakpoint (always present, an empty prompt included) plus one per
- * caller-marked turn that has a block to mark. It does nothing when no turn
- * is marked or when `cache` is `'none'` (that request carries no marks).
- * The adapter adds no mark of its own to a marked request, and turns it
- * appends later carry none, so later requests never exceed this count.
- * Transport-supplied system prefix blocks are taken to carry no breakpoint.
+ * breakpoint only when a prompt block is sent (any prompt that is not the
+ * empty string), plus one per caller-marked turn that has a block to mark.
+ * It does nothing when no turn is marked or when `cache` is `'none'` (that
+ * request carries no marks). The adapter adds no mark of its own to a marked
+ * request, and turns it appends later carry none, so later requests never
+ * exceed this count. Transport-supplied system prefix blocks are taken to
+ * carry no breakpoint.
  */
-function throwIfTooManyCacheBreakpoints(turns: readonly Turn[], cache: ChatOptions['cache']): void {
+function throwIfTooManyCacheBreakpoints(
+  systemPrompt: string,
+  turns: readonly Turn[],
+  cache: ChatOptions['cache']
+): void {
   if (cache === 'none' || !turns.some(isCallerMarked)) return;
   const hasBlock = (t: Turn) =>
     typeof t.content === 'string' || (Array.isArray(t.content) && t.content.length > 0);
-  const count = 1 + turns.filter((t) => isCallerMarked(t) && hasBlock(t)).length;
+  const count =
+    (systemPrompt === '' ? 0 : 1) + turns.filter((t) => isCallerMarked(t) && hasBlock(t)).length;
   if (count > MAX_CACHE_BREAKPOINTS) {
     throw new Error(
       `Turn.cacheMark: this request would carry ${count} cache breakpoints (system prompt and marked turns); the provider allows at most ${MAX_CACHE_BREAKPOINTS}`
@@ -314,6 +320,9 @@ function buildRequest({
   maxTokens,
 }: {
   modelClass: ModelClass;
+  /** Sent as the prompt block, never trimmed. Only the empty string sends no
+   * prompt block: with no `systemPrefix` either, the request has no `system`
+   * member, and no breakpoint is placed on the prompt. */
   systemPrompt: string;
   turns: Turn[];
   tools?: ToolDef[];
@@ -327,7 +336,7 @@ function buildRequest({
    * {@link ChatOptions.cache} and {@link cacheControlFor}.
    * `'none'` wins over everything: no breakpoint is placed anywhere,
    * the caller's {@link Turn.cacheMark} included. `'prefix'` wins over
-   * `cacheConversation`: the system prompt keeps its breakpoint and the
+   * `cacheConversation`: a non-empty system prompt keeps its breakpoint and the
    * adapter places none on the conversation, but a caller's mark is kept. */
   cache?: ChatOptions['cache'];
   /** System blocks sent ahead of the prompt block, as the transport supplied
@@ -342,8 +351,8 @@ function buildRequest({
   maxTokens?: number;
 }): Record<string, unknown> {
   // Render order is tools → system → messages, so the breakpoint on
-  // the (single) system block caches the tools + system prefix
-  // together — no separate tool breakpoint needed.
+  // the prompt block caches the tools + system prefix together — no
+  // separate tool breakpoint needed.
   const cacheControl = cacheControlFor(cache);
   const messages: WireMessage[] = turns.map((t) => {
     const message: WireMessage = { role: t.role, content: t.content };
@@ -351,15 +360,21 @@ function buildRequest({
     return message;
   });
   const callerMarked = turns.some(isCallerMarked);
-  // Any transport-supplied blocks lead the system array; the cache breakpoint
-  // stays on the prompt block, so the prefix and the prompt cache together.
-  const promptBlock = cacheControl
-    ? { type: 'text' as const, text: systemPrompt, cache_control: cacheControl }
-    : { type: 'text' as const, text: systemPrompt };
+  // Transport-supplied blocks lead the system array, unmarked; the
+  // breakpoint sits on the prompt block, so the prefix and prompt cache together.
+  const system: object[] = [...systemPrefix];
+  if (systemPrompt !== '') {
+    system.push(
+      cacheControl
+        ? { type: 'text' as const, text: systemPrompt, cache_control: cacheControl }
+        : { type: 'text' as const, text: systemPrompt }
+    );
+  }
   const base: Record<string, unknown> = {
     model: model ?? models[modelClass],
     max_tokens: maxTokens ?? MAX_TOKENS,
-    system: [...systemPrefix, promptBlock],
+    // Key order is the wire order: `system` stays ahead of `messages`.
+    ...(system.length > 0 ? { system } : {}),
     messages:
       cacheConversation && cacheControl && cache !== 'prefix' && !callerMarked
         ? withConversationCacheBreakpoint(messages, cacheControl)
@@ -703,7 +718,7 @@ export async function chat(
   if (options.turns.length === 0) {
     throw new Error(`${scope}() requires at least one turn`);
   }
-  throwIfTooManyCacheBreakpoints(options.turns, options.cache);
+  throwIfTooManyCacheBreakpoints(options.systemPrompt, options.turns, options.cache);
   validateMaxRetries(options.maxRetries);
   throwIfAborted(options.abortSignal);
   const modelClass: ModelClass = options.modelClass ?? 'reasoning';
@@ -831,7 +846,7 @@ export async function chatWithTools(
   if (options.turns.length === 0) {
     throw new Error(`${scope}() requires at least one turn`);
   }
-  throwIfTooManyCacheBreakpoints(options.turns, options.cache);
+  throwIfTooManyCacheBreakpoints(options.systemPrompt, options.turns, options.cache);
   if (options.tools.length === 0) {
     throw new Error(`${scope}() requires at least one tool`);
   }
@@ -897,7 +912,7 @@ export async function chatWithToolLoop(
   if (options.turns.length === 0) {
     throw new Error(`${scope}() requires at least one turn`);
   }
-  throwIfTooManyCacheBreakpoints(options.turns, options.cache);
+  throwIfTooManyCacheBreakpoints(options.systemPrompt, options.turns, options.cache);
   if (options.tools.length === 0) {
     throw new Error(`${scope}() requires at least one tool`);
   }

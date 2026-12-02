@@ -2,7 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // Caller-placed cache marks on /vertex, held here as on /anthropic. The edge
 // cases of the shared buildRequest (empty-block turns, `cacheMark: false`, the
-// four-breakpoint boundary) are held in src/anthropic/cache-mark.test.ts alone.
+// four-breakpoint boundary) are held in src/anthropic/cache-mark.test.ts, and
+// those of an empty prompt in src/anthropic/empty-prompt.test.ts; the empty
+// prompt's own request on /vertex is held below.
 vi.mock('@anthropic-ai/vertex-sdk', () => import('../test-support/anthropic-vertex-sdk.js'));
 vi.mock('@anthropic-ai/sdk', () => import('../test-support/anthropic-sdk.js'));
 
@@ -206,6 +208,25 @@ describe('vertex caller-placed cache marks', () => {
         ['system.0', 'messages.2.0'],
         ['system.0', 'messages.4.0'],
       ],
+    });
+  });
+
+  it('an empty prompt sends no system member, and a marked last turn is its one mark, on /vertex', async () => {
+    vertexStream.mockReturnValue(textReply());
+
+    await chat({
+      systemPrompt: '',
+      turns: [
+        { role: 'user', content: 'a' },
+        { role: 'assistant', content: 'b' },
+        { role: 'user', content: 'c', cacheMark: true },
+      ],
+    });
+
+    const body = requestBodies(vertexStream)[0];
+    expect({ hasSystem: 'system' in body, marks: cacheMarksOf(body) }).toEqual({
+      hasSystem: false,
+      marks: ['messages.2.0'],
     });
   });
 

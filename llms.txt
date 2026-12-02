@@ -392,8 +392,14 @@ conversation nothing else reads. Within one tool loop `'prefix'` re-sends the
 conversation uncached on every iteration: more plain input tokens per
 iteration, no cache-write premium on the conversation; it pays only when the
 conversation is short or nothing reads it again. The provider's minimum
-cacheable length still applies to the system prompt. Any other value is
-treated as `'default'`.
+cacheable length still applies to the system prompt. An empty `systemPrompt`
+(`''`) sends no prompt block under any value (a transport identity block is still
+sent, unmarked), so under `'prefix'` there is no breakpoint on the system prompt
+and the tools are not cached by one; a prompt of white space is text and is sent
+as a block, marked except under `'none'`. For `Turn.cacheMark`, the
+system prompt's breakpoint counts toward the limit of four only when a prompt
+is sent, so an empty prompt leaves room for four marked turns. Any other value
+is treated as `'default'`.
 `TokenUsage` reports
 `cacheReadInputTokens` / `cacheCreationInputTokens`, plus
 `cacheCreationEphemeral5mInputTokens` / `cacheCreationEphemeral1hInputTokens`
