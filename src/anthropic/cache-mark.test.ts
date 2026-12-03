@@ -233,16 +233,22 @@ describe('anthropic caller-placed cache marks', () => {
     });
   });
 
-  it('an empty system prompt still counts as a breakpoint', async () => {
+  it('an empty system prompt is not counted: four marked turns are sent with four marks, and a fifth is refused with the count 5', async () => {
     mockStream.mockReturnValue(textReply());
 
-    const result = chat({ ...base, systemPrompt: '', turns: markedTurns(4) }).catch(
+    await chat({ ...base, systemPrompt: '', turns: markedTurns(4) });
+    const message = await chat({ ...base, systemPrompt: '', turns: markedTurns(5) }).catch(
       (e: Error) => e.message
     );
 
-    expect({ message: await result, streamCalls: mockStream.mock.calls.length }).toEqual({
+    expect({
+      marks: marksOfRequests(),
+      message,
+      streamCalls: mockStream.mock.calls.length,
+    }).toEqual({
+      marks: [['messages.0.0', 'messages.1.0', 'messages.2.0', 'messages.3.0']],
       message: refusal(5),
-      streamCalls: 0,
+      streamCalls: 1,
     });
   });
 

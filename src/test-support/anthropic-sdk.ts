@@ -112,7 +112,7 @@ export function messageOf(
 
 /** A Messages API request body, as far as the cache tests read it. */
 export interface RequestBody {
-  system: object[];
+  system?: object[];
   messages: { role: string; content: unknown }[];
   [key: string]: unknown;
 }
@@ -127,11 +127,12 @@ export function requestBodies(fn: { mock: { calls: unknown[][] } }): RequestBody
  * The paths of the blocks in a request `body` that carry `cache_control`, in
  * order: `system.<i>` for a system block and `messages.<i>.<j>` for block `j`
  * of message `i`. A message whose content is a string has no block to carry
- * one. For example `['system.0', 'messages.1.0']`.
+ * one. A body without `system` has no system marks. For example
+ * `['system.0', 'messages.1.0']`.
  */
 export function cacheMarksOf(body: RequestBody): string[] {
   const marked: string[] = [];
-  body.system.forEach((block, i) => {
+  (body.system ?? []).forEach((block, i) => {
     if ('cache_control' in block) marked.push(`system.${i}`);
   });
   body.messages.forEach((message, i) => {

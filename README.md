@@ -674,7 +674,12 @@ await anthropic.chat({ systemPrompt, turns, cache: 'none' }); // write nothing
   caches the tools and the system prompt together), and it places none on the
   conversation; a caller's `Turn.cacheMark` is kept. For a call
   that shares its system prompt with sibling calls, but whose own conversation
-  nothing else will read.
+  nothing else will read. With an empty `systemPrompt` there is no breakpoint on
+  the system prompt, so the tools are not cached by one.
+
+An empty `systemPrompt` (`''`) sends no prompt block under any value, and so no
+breakpoint on it; any transport identity block is still sent, unmarked. A prompt
+of white space is text and is sent as a block, marked except under `'none'`.
 
 ```ts
 await anthropic.chatWithToolLoop({ systemPrompt, turns, tools, executor, cache: 'prefix' });
@@ -715,9 +720,11 @@ await anthropic.chatWithTools({
   (a tool loop's, or `chat`'s progress continuation's): the caller's marks stand alone.
 - `cache: 'none'` places no marks, the caller's included. `cache: 'prefix'` stops
   only the adapter's own marks, so the caller's are kept.
-- A request carries at most four breakpoints, and the system prompt's always
-  counts. A request with more is refused before anything is sent, with a plain
-  error, with the request's own count in place of the 5:
+- A request carries at most four breakpoints, and the system prompt's counts
+  when one is sent: an empty prompt (`''`) sends no prompt block and is not
+  counted, so four turns may be marked. A request with more is refused before
+  anything is sent, with a plain error, with the request's own count in place of
+  the 5:
   `Turn.cacheMark: this request would carry 5 cache breakpoints (system prompt and marked turns); the provider allows at most 4`.
   A marked turn with an empty block array places nothing and is not counted.
 - It is honoured by `/anthropic` and `/vertex`, and ignored by `/claude-cli` and

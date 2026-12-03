@@ -349,8 +349,9 @@ export interface Turn {
    * - `cache: 'none'` places no marks, the caller's included. `'prefix'`
    *   stops only the adapter's own marks, so a caller's mark is kept.
    * - A request carries at most four breakpoints (the provider's limit), and
-   *   the system prompt's always counts, an empty prompt included. A request
-   *   with more is refused before anything is sent, with a plain `Error`
+   *   the system prompt's counts when one is sent: an empty prompt (`''`)
+   *   sends no prompt block and is not counted, so four turns may be marked.
+   *   A request with more is refused before anything is sent, with a plain `Error`
    *   whose message starts `Turn.cacheMark: this request would carry`.
    * - A marked turn whose content is an empty array has no block to mark: it
    *   places nothing and is not counted.
@@ -633,7 +634,14 @@ export interface ChatOptions {
    *   never paying the cache-write premium on the conversation. That pays
    *   only when the conversation is short or nothing will read it again.
    *   The provider's minimum cacheable length still applies to the system
-   *   prompt: a prefix shorter than it is not cached under any value.
+   *   prompt: a prefix shorter than it is not cached under any value. With an
+   *   empty `systemPrompt` there is no breakpoint on the system prompt, so the
+   *   tools are not cached by one.
+   *
+   * An empty `systemPrompt` (`''`) sends no prompt block under any value, and
+   * so places no breakpoint on it; any transport identity block is still sent,
+   * unmarked. A prompt of white space is text and is sent as a block, marked
+   * except under `'none'`.
    *
    * There is deliberately no longer-lifetime value: a longer cache lifetime
    * costs more to write and nothing needs it, and an option nobody asks for

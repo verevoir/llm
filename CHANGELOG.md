@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.53.0] — 2026-12-03
+
+- **Action needed: a request with an empty system prompt no longer holds an empty, marked system block**, on `/anthropic` and `/vertex`. A `systemPrompt` of `''` sends no prompt block: with no transport prefix the request has no `system` member, and on the subscription route the identity block is sent alone and unmarked.
+- **The empty prompt is no longer counted against the four breakpoints**, so a request may carry four marked turns, and a fifth is refused with the same message and the request's own count. Under `cache: 'prefix'` an empty prompt leaves no breakpoint on the system prompt, so the tools are not cached by one.
+- **A prompt of white space is sent as before**, as a marked block: the prompt is never trimmed. Every other request is unchanged.
+- **Tests.** `src/anthropic/empty-prompt.test.ts` holds the request of an empty prompt on each call shape and on the subscription route; `src/anthropic/cache-mark.test.ts` holds the count; `src/vertex/cache-mark.test.ts` holds `/vertex`.
+
 ## [0.52.0] — 2026-11-28
 
 **`ChatOptions.maxRetries` lets a call ask for fewer retries of a failed request**, a whole number from 0 to 3 (the length of the policy's list of waits), and 3 when left out.
