@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.53.0] — 2026-12-03
 
 - **Action needed: a request with an empty system prompt no longer holds an empty, marked system block**, on `/anthropic` and `/vertex`. A `systemPrompt` of `''` sends no prompt block: with no transport prefix the request has no `system` member, and on the subscription route the identity block is sent alone and unmarked.
 - **The empty prompt is no longer counted against the four breakpoints**, so a request may carry four marked turns, and a fifth is refused with the same message and the request's own count. Under `cache: 'prefix'` an empty prompt leaves no breakpoint on the system prompt, so the tools are not cached by one.
