@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**`@verevoir/llm/claude-cli` hands the system prompt to `claude` in a file, so a prompt too large for a command line reaches it.** As an argument it could pass the operating system's limit (1 MiB for arguments and environment on macOS, 128 KiB for one argument on Linux), and the spawn then failed with `E2BIG`.
+
+- **Both paths.** A single call and a held session pass `--system-prompt-file <path>` where `--system-prompt <text>` was. The other flags and standard input are unchanged.
+- **Private and removed.** The file is in a directory of its own under the OS temporary directory, directory `0700` and file `0600`, and is removed when the command has exited. It is left behind if the host process is killed, crashes or ends before it has seen the command exit.
+- **A failed write** starts no command and fails with `could not run the claude CLI — could not write the system prompt file under <tmpdir>: <message>`, after each path's own prefix, with the file system's error as its `cause`.
+- **A failed removal** does not change the call's outcome: it is a `console.warn` naming the directory.
+- **Tests.** `src/claude-cli/system-prompt-file.test.ts` holds the helper; `src/claude-cli/chat.test.ts` and `src/claude-cli/session.test.ts` hold each path. `src/test-support/claude-child.ts` gains `readSystemPromptAtSpawn`, `queueRunningChild`, `useScratchTmpdir` and a `pid` a test can set on the fake child.
+
 ## [0.53.0] — 2026-12-03
 
 - **Action needed: a request with an empty system prompt no longer holds an empty, marked system block**, on `/anthropic` and `/vertex`. A `systemPrompt` of `''` sends no prompt block: with no transport prefix the request has no `system` member, and on the subscription route the identity block is sent alone and unmarked.

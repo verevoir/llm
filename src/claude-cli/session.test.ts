@@ -1,11 +1,32 @@
 import { getEventListeners } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:child_process', () => import('../test-support/claude-child.js'));
 
-import { spawn as mockSpawn, fakeClaudeChild as fakeChild } from '../test-support/claude-child.js';
+// The real file system and the real bridge, with the functions a test needs to
+// fail made replaceable.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, rm: vi.fn(actual.rm), writeFile: vi.fn(actual.writeFile) };
+});
+vi.mock('./mcp-bridge.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./mcp-bridge.js')>();
+  return { ...actual, createToolBridge: vi.fn(actual.createToolBridge) };
+});
+
+import {
+  spawn as mockSpawn,
+  fakeClaudeChild as fakeChild,
+  queueRunningChild,
+  useScratchTmpdir,
+  type FakeClaudeChild,
+} from '../test-support/claude-child.js';
+import { createToolBridge } from './mcp-bridge.js';
 import {
   CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE,
   closeSession,
@@ -82,6 +103,8 @@ const ECHO_TOOL: ToolDef = {
 
 const NO_TOOLS = { tools: [], systemPrompt: 'sys', model: undefined };
 
+useScratchTmpdir();
+
 describe('claude-cli session lifecycle (wave 2a)', () => {
   beforeEach(() => {
     mockSpawn.mockReset();
@@ -141,7 +164,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
     });
   });
 
-  it('spawns claude with the stream-json flags and no --mcp-config when there are no tools', async () => {
+  it('spawns claude with -p, then --system-prompt-file <path>, the stream-json flags and no --mcp-config when there are no tools', async () => {
     const { child } = fakeChild();
     mockSpawn.mockImplementationOnce(() => child);
     const session = createSession();
@@ -152,8 +175,8 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
     expect(command).toBe('claude');
     expect(args).toEqual([
       '-p',
-      '--system-prompt',
-      'sys',
+      '--system-prompt-file',
+      expect.any(String),
       '--input-format',
       'stream-json',
       '--output-format',
@@ -165,6 +188,220 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       '--no-session-persistence',
       '--safe-mode',
     ]);
+  });
+
+  describe('system prompt file', () => {
+    let realRm: typeof rm;
+    let realWriteFile: typeof writeFile;
+
+    beforeAll(async () => {
+      const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+      realRm = actual.rm;
+      realWriteFile = actual.writeFile;
+    });
+
+    afterEach(() => {
+      vi.mocked(rm).mockReset();
+      vi.mocked(writeFile).mockReset();
+      vi.mocked(createToolBridge).mockReset();
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    });
+
+    /** A held session whose command is running, and what the command found in
+     * its system prompt file when it was started. */
+    async function startSession(systemPrompt = 'sys') {
+      const { child, spawned } = queueRunningChild();
+      const handle = createSession();
+      await getOrCreateSession(handle, { tools: [], systemPrompt, model: undefined });
+      return { child, handle, atSpawn: await spawned };
+    }
+
+    it("puts no part of the system prompt's text in the held session's argv", async () => {
+      await startSession('first line\nsecond line');
+
+      const args = mockSpawn.mock.calls[0][1] as string[];
+      expect(args.filter((arg) => /first line|second line/.test(arg))).toEqual([]);
+    });
+
+    it("hands a 2 MiB system prompt to the held session's command byte for byte", async () => {
+      // Above both the macOS 1 MiB total and the Linux 128 KiB per-argument
+      // limit, so a prompt this size could not have gone in argv. A smaller
+      // one would not show the limit is gone.
+      const TWO_MIB = 2 * 1024 * 1024;
+      const unit = 'é€😀x';
+      const prompt = unit.repeat(Math.ceil(TWO_MIB / Buffer.byteLength(unit)));
+
+      const { atSpawn } = await startSession(prompt);
+
+      expect({ length: atSpawn.text.length, same: atSpawn.text === prompt }).toEqual({
+        length: prompt.length,
+        same: true,
+      });
+    });
+
+    type Ending = (child: FakeClaudeChild, handle: ReturnType<typeof createSession>) => unknown;
+
+    it.each<[string, Ending]>([
+      [
+        'gone when closeSession ends it and the process exits',
+        async (child, handle) => {
+          await closeSession(handle);
+          child.emit('close', null, 'SIGTERM');
+        },
+      ],
+      ['gone when the process ends on its own', (child) => child.emit('close', 1, null)],
+      [
+        'gone when the process fails to spawn',
+        (child) => child.emit('error', new Error('spawn claude ENOENT')),
+      ],
+    ])(
+      'removes the system prompt directory once the held session ends — %s',
+      async (_name, end) => {
+        const { child, handle, atSpawn } = await startSession();
+
+        await end(child, handle);
+
+        await vi.waitFor(() => expect(existsSync(atSpawn.dir)).toBe(false));
+      }
+    );
+
+    it("keeps the held session's directory 0700 and its file 0600 while the process runs", async () => {
+      const { child, atSpawn } = await startSession();
+      child.emit('close', 0, null);
+
+      expect({ dirMode: atSpawn.dirMode, fileMode: atSpawn.fileMode }).toEqual({
+        dirMode: 0o700,
+        fileMode: 0o600,
+      });
+    });
+
+    /** Whether `rm` has been called on `dir`. Known as soon as a removal
+     * starts, where the file itself goes only some time later. */
+    const removalStarted = (dir: string) => vi.mocked(rm).mock.calls.some(([path]) => path === dir);
+
+    it("keeps the held session's system prompt file while its closed process has not exited", async () => {
+      const { child, handle, atSpawn } = await startSession();
+
+      await closeSession(handle);
+      const removed = removalStarted(atSpawn.dir);
+      child.emit('close', null, 'SIGTERM');
+
+      expect(removed).toBe(false);
+    });
+
+    it('keeps the system prompt file when a started held process reports an error', async () => {
+      const { child, atSpawn } = await startSession();
+      child.pid = 4242;
+
+      child.emit('error', new Error('kill EPERM'));
+      const removed = removalStarted(atSpawn.dir);
+      child.emit('close', null, 'SIGTERM');
+
+      expect(removed).toBe(false);
+    });
+
+    it('leaves no directory when the held session system prompt file cannot be written', async () => {
+      const parent = mkdtempSync(join(tmpdir(), 'claude-cli-session-test-'));
+      vi.stubEnv('TMPDIR', parent);
+      vi.mocked(writeFile).mockImplementation(async (path, data, options) => {
+        if (String(path).includes('claude-cli-system-prompt-')) {
+          throw new Error('ENOSPC: no space left on device');
+        }
+        return realWriteFile(path, data, options);
+      });
+
+      try {
+        await getOrCreateSession(createSession(), NO_TOOLS).catch(() => {});
+
+        expect(readdirSync(parent)).toEqual([]);
+      } finally {
+        rmSync(parent, { recursive: true, force: true });
+      }
+    });
+
+    it('warns naming the directory, and raises nothing, when it cannot be removed after the held process exits', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { child, atSpawn } = await startSession();
+      vi.mocked(rm).mockImplementation(async (path, options) => {
+        if (String(path).includes('claude-cli-system-prompt-')) {
+          throw new Error('EPERM: operation not permitted');
+        }
+        return realRm(path, options);
+      });
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+
+      try {
+        child.emit('close', 1, null);
+        await vi.waitFor(() =>
+          expect(warn).toHaveBeenCalledWith(expect.stringContaining(atSpawn.dir))
+        );
+        // Node reports an unhandled rejection only after the microtask queue
+        // has drained, which one macrotask turn guarantees.
+        await new Promise((resolve) => setImmediate(resolve));
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        rmSync(atSpawn.dir, { recursive: true, force: true });
+      }
+
+      expect(unhandled).toEqual([]);
+    });
+
+    /** The rejection of a session started while the temporary directory does
+     * not exist, so the file cannot be written. */
+    async function startWithoutTmpdir() {
+      vi.stubEnv('TMPDIR', join(tmpdir(), `claude-cli-no-such-dir-${Date.now()}`, 'tmp'));
+      const handle = createSession();
+      const error = await getOrCreateSession(handle, NO_TOOLS).then(
+        () => {
+          throw new Error('expected the session start to reject, and it resolved');
+        },
+        (err: unknown) => err as Error
+      );
+      return { handle, error };
+    }
+
+    it('fails with "claude-cli: session …: could not run the claude CLI — could not write the system prompt file" when the file cannot be written', async () => {
+      const { handle, error } = await startWithoutTmpdir();
+
+      expect(error.message.split(' under ')[0]).toBe(
+        `claude-cli: session ${handle.id}: could not run the claude CLI — could not write the system prompt file`
+      );
+    });
+
+    it("keeps the fs error as the cause when the held session's system prompt file cannot be written", async () => {
+      const { error } = await startWithoutTmpdir();
+
+      expect(error.cause).toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('starts no held process when the file cannot be written', async () => {
+      await startWithoutTmpdir();
+
+      expect(mockSpawn).not.toHaveBeenCalled();
+    });
+
+    it('removes the system prompt directory when the tool bridge cannot be created', async () => {
+      const parent = mkdtempSync(join(tmpdir(), 'claude-cli-session-test-'));
+      vi.stubEnv('TMPDIR', parent);
+      vi.mocked(createToolBridge).mockRejectedValueOnce(new Error('listen EPERM'));
+
+      try {
+        await getOrCreateSession(createSession(), {
+          tools: [ECHO_TOOL],
+          systemPrompt: 'sys',
+          model: undefined,
+        }).catch(() => {});
+
+        expect(
+          readdirSync(parent).filter((name) => name.startsWith('claude-cli-system-prompt-'))
+        ).toEqual([]);
+      } finally {
+        rmSync(parent, { recursive: true, force: true });
+      }
+    });
   });
 
   it('includes --mcp-config and --model when tools/model are supplied', async () => {
@@ -239,6 +476,19 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
   });
 
   describe('concurrent first use of a fresh handle', () => {
+    it('two concurrent getOrCreateSession calls without tools spawn exactly one process', async () => {
+      const { child } = fakeChild();
+      mockSpawn.mockImplementation(() => child);
+      const session = createSession();
+
+      await Promise.all([
+        getOrCreateSession(session, NO_TOOLS),
+        getOrCreateSession(session, NO_TOOLS),
+      ]);
+
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+    });
+
     it('two getOrCreateSession calls fired without awaiting spawn exactly ONE process, not two — the check-then-act race a review caught', async () => {
       const { child } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
@@ -341,11 +591,8 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       });
       // Let the turn's async setup actually land — stdin written,
       // session.pending set, abort listener registered — before killing
-      // the session out from under it. Mirrors this file's existing
-      // setImmediate-based "let async setup land first" pattern (see
-      // 'reuses the same process for a second turn').
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(written).toHaveLength(1);
+      // the session out from under it.
+      await vi.waitFor(() => expect(written).toHaveLength(1));
       expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
 
       await closeSession(session);
@@ -382,10 +629,12 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
     it('reuses the same process for a second turn on the same handle', async () => {
       const { child, emitLine } = fakeChild();
-      mockSpawn.mockImplementationOnce(() => child);
+      mockSpawn.mockImplementationOnce(() => {
+        setImmediate(() => emitLine({ type: 'result', result: 'first' }));
+        return child;
+      });
       const session = createSession();
 
-      setImmediate(() => emitLine({ type: 'result', result: 'first' }));
       const r1 = await runSessionTurn({
         session,
         systemPrompt: 'sys',
@@ -472,7 +721,10 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
     it('a process dying WHILE a turn is pending rejects that turn, rather than hanging', async () => {
       const { child } = fakeChild();
-      mockSpawn.mockImplementationOnce(() => child);
+      mockSpawn.mockImplementationOnce(() => {
+        setImmediate(() => child.emit('close', 1, null));
+        return child;
+      });
       const session = createSession();
 
       const pending = runSessionTurn({
@@ -482,7 +734,6 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       });
-      setImmediate(() => child.emit('close', 1, null));
 
       await expect(pending).rejects.toThrow(/mid-turn/);
     });
@@ -597,7 +848,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
   describe('the per-turn watchdog', () => {
     it('kills the process and refuses rather than hanging when no terminal result event ever arrives', async () => {
       vi.useFakeTimers();
-      const { child } = fakeChild();
+      const { child, written } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -610,6 +861,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       });
       // Nothing ever arrives on stdout for this turn.
       const assertion = expect(pending).rejects.toThrow(/timed out/);
+      await vi.waitFor(() => expect(written).toHaveLength(1));
       await vi.advanceTimersByTimeAsync(SESSION_TURN_TIMEOUT_MS + 1);
       await assertion;
       expect(child.kill).toHaveBeenCalledTimes(1);
@@ -617,7 +869,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
     it('the timeout rejection is a plain Error carrying a code to recognise it by, which classifies as a timeout', async () => {
       vi.useFakeTimers();
-      const { child } = fakeChild();
+      const { child, written } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -628,6 +880,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       }).catch((e: unknown) => e);
+      await vi.waitFor(() => expect(written).toHaveLength(1));
       await vi.advanceTimersByTimeAsync(SESSION_TURN_TIMEOUT_MS + 1);
       const rejection = await settled;
 
@@ -682,19 +935,16 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
     it('does NOT kill an already-resolved session when the same AbortController fires again afterward — the abort-listener-outlives-a-resolved-turn bug, fixed in wave 4', async () => {
       const { child, emitLine } = fakeChild();
-      mockSpawn.mockImplementationOnce(() => child);
+      // setImmediate from inside spawn, not a synchronous emitLine call: the
+      // line must arrive after session.pending is armed, or handleStreamLine's
+      // 'no turn waiting' guard silently discards it.
+      mockSpawn.mockImplementationOnce(() => {
+        setImmediate(() => emitLine({ type: 'result', result: 'done' }));
+        return child;
+      });
       const session = createSession();
       const controller = new AbortController();
 
-      // setImmediate, not a synchronous emitLine call — matching the
-      // established pattern elsewhere in this file (see 'reuses the same
-      // process for a second turn'): a synchronous emitLine here would
-      // race runSessionTurn's own async setup (getOrCreateSession's
-      // await, arming, the stdin write) and arrive before session.pending
-      // is armed, getting silently discarded by handleStreamLine's own
-      // 'no turn waiting' guard — not a defect in the fix, a fixture
-      // ordering issue the existing tests already avoid this same way.
-      setImmediate(() => emitLine({ type: 'result', result: 'done' }));
       const result = await runSessionTurn({
         session,
         systemPrompt: 'sys',
@@ -973,7 +1223,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
   describe('bounds', () => {
     it("does not evict a session while a turn is still in flight, even past the idle timeout — only the per-turn watchdog governs a turn's own length", async () => {
       vi.useFakeTimers();
-      const { child, emitLine } = fakeChild();
+      const { child, written, emitLine } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -984,6 +1234,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       });
+      await vi.waitFor(() => expect(written).toHaveLength(1));
       // Advance well past the idle timeout while the turn is still pending —
       // a long single turn must stay safe; only a long GAP between turns
       // should ever trip the idle timer.
@@ -997,7 +1248,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
     it('resumes the idle countdown only once a turn settles, so a gap AFTER that point does evict', async () => {
       vi.useFakeTimers();
-      const { child, emitLine } = fakeChild();
+      const { child, written, emitLine } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -1008,7 +1259,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       });
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.waitFor(() => expect(written).toHaveLength(1));
       emitLine({ type: 'result', result: 'first' });
       await p1;
 
@@ -1073,8 +1324,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         maxToolCalls: 0,
         signal: controller.signal,
       });
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(written).toHaveLength(1);
+      await vi.waitFor(() => expect(written).toHaveLength(1));
       expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
 
       // Fill up to (but not over) the cap with idle sessions — `victim`

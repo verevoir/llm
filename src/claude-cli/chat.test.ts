@@ -16,22 +16,41 @@ import {
   ATTR_VEREVOIR_SESSION_ID,
 } from '../otel.js';
 import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // Mock node:child_process's spawn before importing the adapter. Each test
 // configures the fake child process's stdout/stderr/exit behaviour.
 vi.mock('node:child_process', () => import('../test-support/claude-child.js'));
 
-import { spawn as mockSpawn, fakeClaudeChild as fakeChild } from '../test-support/claude-child.js';
+// The real file system, with `rm` and `writeFile` made replaceable so a test
+// can fail the removal or the writing of the system prompt's file.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, rm: vi.fn(actual.rm), writeFile: vi.fn(actual.writeFile) };
+});
+
+import {
+  spawn as mockSpawn,
+  fakeClaudeChild as fakeChild,
+  queueRunningChild,
+  useScratchTmpdir,
+  type FakeClaudeChild,
+} from '../test-support/claude-child.js';
 import {
   ALLOWED_ENV_VARS,
   allowedEnv,
   chat,
   CLAUDE_CLI_CREDENTIAL_ENV_VAR,
+  CLAUDE_CLI_IDLE_TIMEOUT_CODE,
   PROVIDER,
   resetClaudeCliVersionCacheForTests,
 } from './index.js';
 import { setModelSpanSink, type ModelSpan, type TokenUsage } from '../index.js';
+
+useScratchTmpdir();
 
 // ── stream-json fixture helpers ──────────────────────────────────────────
 // The real CLI's stdout, in --output-format stream-json, is one JSON
@@ -327,7 +346,7 @@ describe('claudeCli.chat', () => {
     else process.env.CLAUDE_CODE_USE_VERTEX = originalUseVertex;
   });
 
-  it('spawns "claude" with -p, --system-prompt, --disallowedTools "*" (not --tools ""), stream-json in+out, strict MCP isolation, no persistence, safe-mode', async () => {
+  it('spawns "claude" with -p, then --system-prompt-file <path>, --disallowedTools "*" (not --tools ""), stream-json in+out, strict MCP isolation, no persistence, safe-mode', async () => {
     mockSuccessfulCall(streamOutput({ result: 'ok' }));
 
     await chat({ systemPrompt: 'you are a lens', turns: [{ role: 'user', content: 'diff here' }] });
@@ -336,8 +355,8 @@ describe('claudeCli.chat', () => {
     expect(command).toBe('claude');
     expect(args).toEqual([
       '-p',
-      '--system-prompt',
-      'you are a lens',
+      '--system-prompt-file',
+      expect.any(String),
       '--input-format',
       'stream-json',
       '--output-format',
@@ -920,6 +939,283 @@ describe('claudeCli.chat', () => {
     ).rejects.toThrow(/could not run the claude CLI.*ENOENT/);
   });
 
+  describe('system prompt file', () => {
+    const TURNS = [{ role: 'user' as const, content: 'q' }];
+    /** Any budget will do: the clock is faked and advanced by exactly this. */
+    const IDLE_MS = 1000;
+    const ABORT_REASON = new Error('stopped by the caller');
+    let realRm: typeof rm;
+    let realWriteFile: typeof writeFile;
+    let emptyTmpdir: string | undefined;
+
+    beforeAll(async () => {
+      const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+      realRm = actual.rm;
+      realWriteFile = actual.writeFile;
+    });
+
+    afterEach(() => {
+      vi.mocked(rm).mockReset();
+      vi.mocked(writeFile).mockReset();
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      if (emptyTmpdir) rmSync(emptyTmpdir, { recursive: true, force: true });
+      emptyTmpdir = undefined;
+    });
+
+    /** Point `TMPDIR` at a new empty directory, so whatever a call leaves
+     * behind can be listed. */
+    function useEmptyTmpdir() {
+      emptyTmpdir = mkdtempSync(join(tmpdir(), 'claude-cli-chat-test-'));
+      vi.stubEnv('TMPDIR', emptyTmpdir);
+      return emptyTmpdir;
+    }
+
+    function answer(child: FakeClaudeChild) {
+      child.stdout.emit('data', Buffer.from(streamOutput({ result: 'ok' })));
+      child.emit('close', 0, null);
+    }
+
+    /** A call whose command is running, with the `--version` spawn that
+     * follows an answer already queued. */
+    async function startCall(systemPrompt = 'sys') {
+      const running = queueRunningChild();
+      queueCall(DEFAULT_VERSION_OUTPUT);
+      const controller = new AbortController();
+      const outcome: Promise<unknown> = chat({
+        systemPrompt,
+        turns: TURNS,
+        abortSignal: controller.signal,
+        idleTimeoutMs: IDLE_MS,
+      }).then(
+        (reply) => reply.content,
+        (err: unknown) => err
+      );
+      const atSpawn = await running.spawned;
+      return { child: running.child, controller, outcome, atSpawn };
+    }
+
+    type Ending = (child: FakeClaudeChild, controller: AbortController) => unknown;
+    const answers: Ending = (child) => answer(child);
+    const exitsNonZero: Ending = (child) => child.emit('close', 1, null);
+    const failsToSpawn: Ending = (child) => child.emit('error', new Error('spawn claude ENOENT'));
+    const idleTimeoutKills: Ending = () => vi.advanceTimersByTime(IDLE_MS);
+    const abortKills: Ending = (_child, controller) => controller.abort(ABORT_REASON);
+    /** The `close` a killed command sends, in the same turn as the kill so it
+     * has arrived before the rejected call resumes. */
+    const thenExits =
+      (kill: Ending): Ending =>
+      (child, controller) => {
+        kill(child, controller);
+        child.emit('close', null, 'SIGTERM');
+      };
+    const goesSilent = thenExits(idleTimeoutKills);
+    const isAborted = thenExits(abortKills);
+
+    it("puts no part of the system prompt's text in argv", async () => {
+      mockSuccessfulCall(streamOutput({ result: 'ok' }));
+
+      await chat({ systemPrompt: 'first line\nsecond line', turns: TURNS });
+
+      const args = mockSpawn.mock.calls[0][1] as string[];
+      expect(args.filter((arg) => /first line|second line/.test(arg))).toEqual([]);
+    });
+
+    it('hands a 2 MiB system prompt to the command byte for byte', async () => {
+      // Above both the macOS 1 MiB total and the Linux 128 KiB per-argument
+      // limit, so a prompt this size could not have gone in argv. A smaller
+      // one would not show the limit is gone.
+      const TWO_MIB = 2 * 1024 * 1024;
+      const unit = 'é€😀x';
+      const prompt = unit.repeat(Math.ceil(TWO_MIB / Buffer.byteLength(unit)));
+
+      const { child, outcome, atSpawn } = await startCall(prompt);
+      answer(child);
+      await outcome;
+
+      expect({ length: atSpawn.text.length, same: atSpawn.text === prompt }).toEqual({
+        length: prompt.length,
+        same: true,
+      });
+    });
+
+    it('keeps the directory 0700 and the file 0600 while the command runs', async () => {
+      const { child, outcome, atSpawn } = await startCall();
+      answer(child);
+      await outcome;
+
+      expect({ dirMode: atSpawn.dirMode, fileMode: atSpawn.fileMode }).toEqual({
+        dirMode: 0o700,
+        fileMode: 0o600,
+      });
+    });
+
+    it.each<[string, Ending]>([
+      ['gone when the command answers', answers],
+      ['gone when the command exits non-zero', exitsNonZero],
+      ['gone when the idle timeout fires', goesSilent],
+      ['gone when the command fails to spawn', failsToSpawn],
+      ['gone when the caller aborts', isAborted],
+    ])('removes the system prompt directory after the call ends — %s', async (_name, end) => {
+      vi.useFakeTimers();
+      const { child, controller, outcome, atSpawn } = await startCall();
+
+      await end(child, controller);
+      await outcome;
+
+      expect(existsSync(atSpawn.dir)).toBe(false);
+    });
+
+    it.each<[string, Ending]>([
+      ['still there after an idle timeout', idleTimeoutKills],
+      ['still there after an abort', abortKills],
+    ])(
+      'keeps the system prompt file while the killed command has not exited — %s',
+      async (_name, kill) => {
+        vi.useFakeTimers();
+        const { child, controller, outcome, atSpawn } = await startCall();
+
+        await kill(child, controller);
+        await outcome;
+        const stillThere = existsSync(atSpawn.path);
+        child.emit('close', null, 'SIGTERM');
+
+        expect(stillThere).toBe(true);
+      }
+    );
+
+    it('keeps the system prompt file when a started command reports an error before it exits', async () => {
+      const { child, outcome, atSpawn } = await startCall();
+      child.pid = 4242;
+
+      child.emit('error', new Error('kill EPERM'));
+      await outcome;
+      const stillThere = existsSync(atSpawn.path);
+      child.emit('close', null, 'SIGTERM');
+
+      expect(stillThere).toBe(true);
+    });
+
+    it('removes the system prompt directory when spawn itself throws', async () => {
+      const parent = useEmptyTmpdir();
+      mockSpawn.mockImplementationOnce(() => {
+        throw new Error('spawn E2BIG');
+      });
+
+      await rejectionOf(chat({ systemPrompt: 'sys', turns: TURNS }));
+
+      expect(readdirSync(parent)).toEqual([]);
+    });
+
+    it('removes the system prompt directory when the caller aborts while the file is being written', async () => {
+      const parent = useEmptyTmpdir();
+      const controller = new AbortController();
+      vi.mocked(writeFile).mockImplementation(async (path, data, options) => {
+        controller.abort(ABORT_REASON);
+        return realWriteFile(path, data, options);
+      });
+
+      await rejectionOf(
+        chat({ systemPrompt: 'sys', turns: TURNS, abortSignal: controller.signal })
+      );
+
+      expect(readdirSync(parent)).toEqual([]);
+    });
+
+    it('leaves no directory when the system prompt file cannot be written', async () => {
+      const parent = useEmptyTmpdir();
+      vi.mocked(writeFile).mockImplementation(async (path, data, options) => {
+        if (String(path).includes('claude-cli-system-prompt-')) {
+          throw new Error('ENOSPC: no space left on device');
+        }
+        return realWriteFile(path, data, options);
+      });
+
+      await rejectionOf(chat({ systemPrompt: 'sys', turns: TURNS }));
+
+      expect(readdirSync(parent)).toEqual([]);
+    });
+
+    /** Make removing a system prompt's directory fail; every other `rm` runs. */
+    function refuseRemoval() {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.mocked(rm).mockImplementation(async (path, options) => {
+        if (String(path).includes('claude-cli-system-prompt-')) {
+          throw new Error('EPERM: operation not permitted');
+        }
+        return realRm(path, options);
+      });
+    }
+
+    it.each<[string, Ending, unknown]>([
+      [
+        'an idle timeout rejects with its code',
+        goesSilent,
+        expect.objectContaining({ code: CLAUDE_CLI_IDLE_TIMEOUT_CODE }),
+      ],
+      ["an abort rejects with the caller's reason", isAborted, ABORT_REASON],
+      ['an answer resolves with the reply text', answers, 'ok'],
+    ])(
+      "keeps the call's own outcome when the directory cannot be removed — %s",
+      async (_name, end, expected) => {
+        refuseRemoval();
+        vi.useFakeTimers();
+        const { child, controller, outcome, atSpawn } = await startCall();
+
+        await end(child, controller);
+        const result = await outcome;
+        rmSync(atSpawn.dir, { recursive: true, force: true });
+
+        expect(result).toEqual(expected);
+      }
+    );
+
+    it('warns naming the directory when it cannot be removed after a call', async () => {
+      refuseRemoval();
+      const { child, outcome, atSpawn } = await startCall();
+
+      answer(child);
+      await outcome;
+      rmSync(atSpawn.dir, { recursive: true, force: true });
+
+      expect(console.warn).toHaveBeenCalledWith(expect.stringContaining(atSpawn.dir));
+    });
+
+    /** The rejection of a call made while the temporary directory does not
+     * exist, so the file cannot be written. */
+    function callWithoutTmpdir(systemPrompt = 'sys') {
+      vi.stubEnv('TMPDIR', join(tmpdir(), `claude-cli-no-such-dir-${Date.now()}`, 'tmp'));
+      return rejectionOf(chat({ systemPrompt, turns: TURNS }));
+    }
+
+    it('fails with "could not run the claude CLI — could not write the system prompt file" when the file cannot be written', async () => {
+      const error = await callWithoutTmpdir();
+
+      expect(error.message).toMatch(
+        /^claudeCli\.chat\(\): could not run the claude CLI — could not write the system prompt file under /
+      );
+    });
+
+    it('keeps the fs error as the cause when the system prompt file cannot be written', async () => {
+      const error = await callWithoutTmpdir();
+
+      expect(error.cause).toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('holds no part of the prompt in the write-failure message', async () => {
+      const error = await callWithoutTmpdir('PROMPT-TEXT-THAT-MUST-STAY-OUT');
+
+      expect(error.message).not.toContain('PROMPT-TEXT-THAT-MUST-STAY-OUT');
+    });
+
+    it('starts no command when the system prompt file cannot be written', async () => {
+      await callWithoutTmpdir();
+
+      expect(mockSpawn).not.toHaveBeenCalled();
+    });
+  });
+
   it('throws when no turns are supplied', async () => {
     await expect(chat({ systemPrompt: 'sys', turns: [] })).rejects.toThrow(/at least one turn/);
     expect(mockSpawn).not.toHaveBeenCalled();
@@ -974,26 +1270,18 @@ describe('claudeCli.chat', () => {
     });
 
     it('kills the spawned child and rejects with the signal reason when aborted while claude is still running', async () => {
-      const { child } = fakeChild();
-      mockSpawn.mockImplementationOnce(() => child);
-      // Deliberately never emits 'close' or 'error' — as far as this test
-      // is concerned, the process stays "running" for its entire duration.
-      // This is the exact case the finding named: an abort while the call
-      // has NOT naturally finished, as opposed to one that arrives after.
+      // Never emits 'close' or 'error': the abort arrives while the call has
+      // NOT naturally finished. If the wiring under test were missing, this
+      // would hang rather than resolve.
+      const { child, spawned } = queueRunningChild();
 
       const controller = new AbortController();
-      // chat() is async but runs synchronously up to its first internal
-      // await (on runClaudeCli's own promise) — so by the time this call
-      // returns control here, spawn() has already been invoked and the
-      // abort listener already attached. No manual tick is needed before
-      // aborting; if the wiring under test were missing, this would hang
-      // rather than resolve, which is exactly the failure this test
-      // exists to catch.
       const chatPromise = chat({
         systemPrompt: 'sys',
         turns: [{ role: 'user', content: 'q' }],
         abortSignal: controller.signal,
       });
+      await spawned;
       controller.abort(new Error('aborted mid-call'));
 
       await expect(chatPromise).rejects.toThrow('aborted mid-call');
@@ -1005,10 +1293,9 @@ describe('claudeCli.chat', () => {
     // never both fire for the same call.
     it('an abort that lands while the idle timer is still pending settles exactly once (the abort), kills the child exactly once, and leaves no stray idle-timeout firing later', async () => {
       vi.useFakeTimers();
-      const { child } = fakeChild();
-      mockSpawn.mockImplementationOnce(() => child);
-      // Deliberately never emits any stdout/stderr/close — the idle timer
-      // is the only thing racing the abort here.
+      // Never emits any stdout/stderr/close — the idle timer is the only
+      // thing racing the abort here.
+      const { child, spawned } = queueRunningChild();
 
       const controller = new AbortController();
       const chatPromise = chat({
@@ -1021,6 +1308,7 @@ describe('claudeCli.chat', () => {
       // Advance to short of the idle budget, THEN abort — the idle timer
       // is still genuinely pending when the abort arrives, not already
       // fired.
+      await spawned;
       await vi.advanceTimersByTimeAsync(900);
       controller.abort(new Error('budget exceeded'));
 

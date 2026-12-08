@@ -184,6 +184,24 @@
  * substrate has no lever here and should know that, not discover it by
  * the field quietly doing nothing.
  *
+ * SYSTEM PROMPT BY FILE. The system prompt reaches `claude` through
+ * `--system-prompt-file <path>`, never as an argument, on a single call and
+ * on a held session alike. A command line has a size limit — on macOS the
+ * arguments and the environment together may not pass 1 MiB, on Linux one
+ * argument may not pass 128 KiB — and past it the spawn fails with E2BIG. It
+ * also keeps the prompt out of argv, where `ps` can show it to other local
+ * users. The file is written (system-prompt-file.ts) into a directory of its
+ * own under `os.tmpdir()`, which `TMPDIR` decides: directory 0700, file 0600.
+ * It is removed once the command has exited, however the call or session ends.
+ * An abort or an idle timeout rejects at once, so the removal then
+ * follows the rejection; closing a held session likewise leaves the removal to
+ * its process's exit. ACCEPTED RISK: the prompt is on disk in plain text until
+ * then, and if the host process ends before it has seen the command exit
+ * (killed, crashed, or simply finished) the file stays behind, protected only
+ * by those modes. A file that cannot be written fails the call, before any
+ * command is started, as "could not run the claude CLI — could not write the
+ * system prompt file under …".
+ *
  * `options.stream` IS ACCEPTED, NEVER USED, as `maxTokens` is. There is no
  * Messages API request here to send whole or as a stream: the reply is read
  * from the CLI's terminal `result` event whatever the option says, and
@@ -303,7 +321,7 @@
  * being exact.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fireUsageHook } from '../audit-hook.js';
 import type {
@@ -320,6 +338,11 @@ import type {
 import { ALLOWED_ENV_VARS, allowedEnv, CLAUDE_CLI_CREDENTIAL_ENV_VAR, PROVIDER } from './env.js';
 import { readReportedCost } from './cost.js';
 import { anthropicStopKind } from '../anthropic/stop-kind.js';
+import {
+  removeSystemPromptFile,
+  writeSystemPromptFile,
+  type SystemPromptFile,
+} from './system-prompt-file.js';
 import {
   CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE,
   closeSession,
@@ -366,12 +389,13 @@ export {
  * `--bare` / `--json-schema` / `--allowedTools` are not used instead.
  * `--model` is appended only when `model` is supplied — see the file
  * header's MODEL PINNING paragraph; omitting it leaves the CLI's own
- * default model selection untouched. */
-function buildArgs(systemPrompt: string, model: string | undefined): string[] {
+ * default model selection untouched. The system prompt is passed as a path —
+ * see the file header's SYSTEM PROMPT BY FILE paragraph. */
+function buildArgs(systemPromptPath: string, model: string | undefined): string[] {
   const args = [
     '-p',
-    '--system-prompt',
-    systemPrompt,
+    '--system-prompt-file',
+    systemPromptPath,
     '--input-format',
     'stream-json',
     '--output-format',
@@ -956,7 +980,11 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
  * (`child.kill()`, when one has been spawned) and the returned promise
  * rejects immediately with the signal's own reason (see `abortReason`),
  * rather than either waiting for the process to exit on its own or
- * reporting the abort as an ordinary spawn failure. */
+ * reporting the abort as an ordinary spawn failure.
+ *
+ * `onOver` is called once, when no command is left running: it has closed,
+ * or it never started. That can be after the promise has rejected, so
+ * whatever the command may still be reading is released there. */
 /** How long `runClaudeCli` tolerates a gap with NO stdout/stderr output at
  * all before killing the child and refusing — reset on every chunk inside
  * the function below (see `resetIdleTimer`). IDLE, not wall-clock: a call
@@ -1036,10 +1064,19 @@ function runClaudeCli(
   args: string[],
   input: string,
   signal?: AbortSignal,
-  idleTimeoutMsOverride?: number
+  idleTimeoutMsOverride?: number,
+  onOver?: () => void
 ): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
+    let over = false;
+    const commandOver = () => {
+      if (over) return;
+      over = true;
+      onOver?.();
+    };
+
     if (signal?.aborted) {
+      commandOver();
       reject(abortReason(signal));
       return;
     }
@@ -1049,7 +1086,15 @@ function runClaudeCli(
     // header's ISOLATION paragraph: a project CLAUDE.md/.mcp.json live
     // relative to cwd, and the caller's cwd is often the very repository
     // this call must not see into.
-    const child = spawn('claude', args, { env: allowedEnv(process.env), cwd: tmpdir() });
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn('claude', args, { env: allowedEnv(process.env), cwd: tmpdir() });
+    } catch (err) {
+      // Some spawn failures are thrown rather than emitted, and then no
+      // event will ever say the command is over.
+      commandOver();
+      throw err;
+    }
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -1128,10 +1173,17 @@ function runClaudeCli(
     });
     // e.g. ENOENT — claude is not on PATH at all. A spawn-level failure,
     // distinct from a non-zero exit; both end up refusing (see chat()).
-    child.on('error', (err) => finish(() => reject(err)));
-    child.on('close', (exitCode, signal) =>
-      finish(() => resolve({ stdout, stderr, exitCode, signal }))
-    );
+    child.on('error', (err) => {
+      // A started command also emits 'error' (a failed kill, for one) while
+      // it is still running; only one with no pid never started.
+      if (child.pid === undefined) commandOver();
+      finish(() => reject(err));
+    });
+    child.on('close', (exitCode, signal) => {
+      // Outside finish(): an aborted or timed-out call has already settled.
+      commandOver();
+      finish(() => resolve({ stdout, stderr, exitCode, signal }));
+    });
     // #289: `child.stdin` is its own stream — a write failure on it
     // (EPIPE, when claude exits before reading stdin) emits 'error'
     // THERE, not on `child`; with no listener, Node throws. Swallowed
@@ -1313,7 +1365,6 @@ async function chatImpl(
     );
   }
 
-  const args = buildArgs(options.systemPrompt, options.model);
   const input = buildStreamInputLine(joinTurns(options.turns));
   // options.onProgress is accepted per the shared ChatOptions contract but
   // never invoked — see the file header's `onProgress` paragraph for why
@@ -1321,9 +1372,32 @@ async function chatImpl(
   // likewise accepted and never used — see the file header's MODEL
   // PINNING / maxTokens paragraph.
 
+  let promptFile: SystemPromptFile;
+  try {
+    promptFile = await writeSystemPromptFile(options.systemPrompt);
+  } catch (err) {
+    // Says the CLI was never tried, and where to look: TMPDIR, its
+    // permissions, its free space.
+    throw new Error(
+      `claudeCli.chat(): could not run the claude CLI — could not write the system prompt file under ${tmpdir()}: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
+    );
+  }
+
+  // Set only once the command is over, so a call rejected while its command
+  // is still running does not wait for it.
+  let removal: Promise<void> | undefined;
   let spawned: SpawnResult;
   try {
-    spawned = await runClaudeCli(args, input, options.abortSignal, options.idleTimeoutMs);
+    spawned = await runClaudeCli(
+      buildArgs(promptFile.path, options.model),
+      input,
+      options.abortSignal,
+      options.idleTimeoutMs,
+      () => {
+        removal = removeSystemPromptFile(promptFile, 'claudeCli.chat()');
+      }
+    );
   } catch (err) {
     if (options.abortSignal?.aborted) {
       // Killed and rejected by runClaudeCli's abort wiring — rethrow the
@@ -1345,6 +1419,9 @@ async function chatImpl(
     throw new Error(
       `claudeCli.chat(): could not run the claude CLI — ${err instanceof Error ? err.message : String(err)}`
     );
+  } finally {
+    // Never rejects, so the call's own outcome reaches the caller unchanged.
+    await removal;
   }
 
   if (spawned.exitCode !== 0) {
