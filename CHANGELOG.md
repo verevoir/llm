@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.54.0] — 2026-12-08
 
 **`@verevoir/llm/claude-cli` hands the system prompt to `claude` in a file, so a prompt too large for a command line reaches it.** As an argument it could pass the operating system's limit (1 MiB for arguments and environment on macOS, 128 KiB for one argument on Linux), and the spawn then failed with `E2BIG`.
 
