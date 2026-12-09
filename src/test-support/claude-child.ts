@@ -4,6 +4,10 @@
  *   vi.mock('node:child_process', () => import('../test-support/claude-child.js'));
  *
  * `spawn` is a `vi.fn` each test scripts, usually to return a `fakeClaudeChild`.
+ * `readSystemPromptAtSpawn` reads the system prompt file a spawn was given, and
+ * `queueRunningChild` queues a child that does so and stays running.
+ * `useScratchTmpdir` keeps what a test leaves in the temporary directory out of
+ * the real one.
  * Vitest gives each test file its own copy of this module.
  *
  * The build leaves this directory out (`tsconfig.build.json`), so nothing here
@@ -11,9 +15,26 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, vi } from 'vitest';
 
 export const spawn = vi.fn();
+
+/** Give each test its own `TMPDIR`, deleted afterwards. A fake child that
+ * never closes leaves its system prompt file behind. */
+export function useScratchTmpdir() {
+  let scratch: string;
+  beforeEach(() => {
+    scratch = mkdtempSync(join(tmpdir(), 'claude-cli-test-'));
+    vi.stubEnv('TMPDIR', scratch);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+}
 
 export type FakeClaudeChild = EventEmitter & {
   stdout: EventEmitter;
@@ -24,6 +45,8 @@ export type FakeClaudeChild = EventEmitter & {
     on: (event: string, listener: (...args: unknown[]) => void) => void;
   };
   kill: ReturnType<typeof vi.fn>;
+  /** Unset, as on a child that never started, until a test assigns it. */
+  pid?: number;
 };
 
 /**
@@ -53,6 +76,50 @@ export function fakeClaudeChild() {
     emitLine: (obj: unknown) => child.stdout.emit('data', Buffer.from(JSON.stringify(obj) + '\n')),
     emitRaw: (text: string) => child.stdout.emit('data', Buffer.from(text)),
   };
+}
+
+/** What a command would have found at its `--system-prompt-file` path. */
+export interface SystemPromptAtSpawn {
+  path: string;
+  dir: string;
+  text: string;
+  dirMode: number;
+  fileMode: number;
+}
+
+/** Read the file named by `--system-prompt-file` in a spawn's `args`.
+ * Synchronous, so it sees the file as it is when `spawn` is called. */
+export function readSystemPromptAtSpawn(args: readonly string[]): SystemPromptAtSpawn {
+  const flag = args.indexOf('--system-prompt-file');
+  if (flag < 0) throw new Error('test setup: spawn was given no --system-prompt-file');
+  const path = args[flag + 1];
+  const dir = dirname(path);
+  return {
+    path,
+    dir,
+    text: readFileSync(path, 'utf8'),
+    dirMode: statSync(dir).mode & 0o777,
+    fileMode: statSync(path).mode & 0o777,
+  };
+}
+
+/** Queue one spawn: a child that stays running until the test ends it.
+ * `spawned` resolves, when `spawn` is called, with what the system prompt file
+ * held then. Await it before acting on the child: the adapter writes the file
+ * first, so `spawn` is not called synchronously with the adapter's call. */
+export function queueRunningChild() {
+  const fake = fakeClaudeChild();
+  const spawned = new Promise<SystemPromptAtSpawn>((resolve, reject) => {
+    spawn.mockImplementationOnce((_command: string, args: string[]) => {
+      try {
+        resolve(readSystemPromptAtSpawn(args));
+      } catch (err) {
+        reject(err);
+      }
+      return fake.child;
+    });
+  });
+  return { ...fake, spawned };
 }
 
 /** Queue one spawn: a child that writes `stdout` and then closes with code 0. */

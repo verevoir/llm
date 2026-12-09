@@ -32,7 +32,7 @@
  * with `session` set, held only for prompt-cache warmth).
  *
  * THE SYSTEM PROMPT, MODEL, AND TOOL SET ARE FIXED AT SPAWN. `-p`'s
- * `--system-prompt` and `--model` are startup flags, not something a
+ * `--system-prompt-file` and `--model` are startup flags, not something a
  * stream-json turn can change mid-process, and the MCP bridge's tool
  * declarations are baked into its shim script at generation time. A
  * later call reusing the same handle with a DIFFERENT systemPrompt,
@@ -41,7 +41,9 @@
  * keeping the old binding or silently reconfiguring it — the same
  * "declares it rather than pretending" standard this whole adapter
  * holds itself to. Close the session and open a new one to change any
- * of those.
+ * of those. The system prompt is handed over in a private temporary file,
+ * removed once the session's process has exited, because a command line has a
+ * size limit (E2BIG) — see index.ts's SYSTEM PROMPT BY FILE paragraph.
  *
  * DEAD-HANDLE SAFETY. `getOrCreateSession` never distinguishes "this id
  * was never used", "its process already exited", and "it was evicted" —
@@ -134,6 +136,11 @@ import { allowedEnv } from './env.js';
 import { createToolBridge, type ArmedTurnState, type ToolBridge } from './mcp-bridge.js';
 import type { BridgeToolResult } from './mcp-bridge.js';
 import type { ToolExecutor, ToolUse } from '../index.js';
+import {
+  removeSystemPromptFile,
+  writeSystemPromptFile,
+  type SystemPromptFile,
+} from './system-prompt-file.js';
 
 /** An opaque handle to a held `claude` session — see index.ts's file
  * header (wave 3) for the full contract. Carries nothing but an id:
@@ -188,6 +195,8 @@ interface HeldSession {
   bridge: ToolBridge | null;
   toolNames: string[];
   systemPrompt: string;
+  /** The file `systemPrompt` was handed to the process in. */
+  promptFile: SystemPromptFile;
   model: string | undefined;
   idleTimer: ReturnType<typeof setTimeout>;
   closed: boolean;
@@ -373,19 +382,20 @@ function describeCloseLike(code: number | null, signal: NodeJS.Signals | null): 
 }
 
 /** Flags for a held session's spawn — the streaming counterpart of
- * index.ts's own `buildArgs` for the single-shot path. See this file's
+ * index.ts's own `buildArgs` for the single-shot path. The system prompt is
+ * passed as a path (index.ts's SYSTEM PROMPT BY FILE paragraph). See this file's
  * header for why each stream-json flag is here, and index.ts's for why
  * `--strict-mcp-config` / `--no-session-persistence` / `--safe-mode` are
  * unconditional on every invocation regardless of transport. */
 function buildSessionArgs(
-  systemPrompt: string,
+  systemPromptPath: string,
   model: string | undefined,
   mcpConfigPath: string | undefined
 ): string[] {
   const args = [
     '-p',
-    '--system-prompt',
-    systemPrompt,
+    '--system-prompt-file',
+    systemPromptPath,
     '--input-format',
     'stream-json',
     '--output-format',
@@ -473,10 +483,17 @@ function wireSessionEvents(session: HeldSession): void {
     }
     if (session.bridge) void session.bridge.close();
   };
-  session.child.on('close', (code, signal) => onGone(describeCloseLike(code, signal)));
-  session.child.on('error', (err) =>
-    onGone(`could not run — ${err instanceof Error ? err.message : String(err)}`)
-  );
+  const removePromptFile = () =>
+    void removeSystemPromptFile(session.promptFile, `claude-cli: session ${session.id}`);
+  session.child.on('close', (code, signal) => {
+    removePromptFile();
+    onGone(describeCloseLike(code, signal));
+  });
+  session.child.on('error', (err) => {
+    // A started process also emits 'error' while still running; only one with no pid never started.
+    if (session.child.pid === undefined) removePromptFile();
+    onGone(`could not run — ${err instanceof Error ? err.message : String(err)}`);
+  });
 }
 
 interface SessionBinding {
@@ -566,12 +583,32 @@ export async function getOrCreateSession(
       await killHeld(existing);
     }
 
-    const bridge = binding.tools.length > 0 ? await createToolBridge(binding.tools) : null;
-    const args = buildSessionArgs(binding.systemPrompt, binding.model, bridge?.mcpConfigPath);
-    const child = spawn('claude', args, {
-      env: allowedEnv(process.env),
-      cwd: tmpdir(),
-    }) as ChildProcessWithoutNullStreams;
+    const scope = `claude-cli: session ${handle.id}`;
+    let promptFile: SystemPromptFile;
+    try {
+      promptFile = await writeSystemPromptFile(binding.systemPrompt);
+    } catch (err) {
+      throw new Error(
+        `${scope}: could not run the claude CLI — could not write the system prompt file under ` +
+          `${tmpdir()}: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err }
+      );
+    }
+
+    let bridge: ToolBridge | null;
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      bridge = binding.tools.length > 0 ? await createToolBridge(binding.tools) : null;
+      const args = buildSessionArgs(promptFile.path, binding.model, bridge?.mcpConfigPath);
+      child = spawn('claude', args, {
+        env: allowedEnv(process.env),
+        cwd: tmpdir(),
+      }) as ChildProcessWithoutNullStreams;
+    } catch (err) {
+      // No child exists to end, so nothing else would remove the file.
+      await removeSystemPromptFile(promptFile, scope);
+      throw err;
+    }
 
     const session: HeldSession = {
       id: handle.id,
@@ -579,6 +616,7 @@ export async function getOrCreateSession(
       bridge,
       toolNames: binding.tools.map((t) => t.name),
       systemPrompt: binding.systemPrompt,
+      promptFile,
       model: binding.model,
       idleTimer: setTimeout(() => {}, 0),
       closed: false,

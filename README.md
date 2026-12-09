@@ -143,6 +143,21 @@ runtime; only real silence is. Default 10 minutes; override per call with
 
 **`claude-cli` environment.** The child `claude` sees only `PATH`, `HOME`, `TMPDIR`, `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CONFIG_DIR` (a path, not a secret; see the CHANGELOG `SECURITY:` entry for 0.36.0); nothing else is passed through.
 
+**`claude-cli` system prompt.** The system prompt reaches `claude` as
+`--system-prompt-file <path>`, never as an argument, on single calls and held
+sessions alike. A command line has a size limit (on macOS 1 MiB for the arguments
+and environment together, on Linux 128 KiB for one argument) past which the spawn
+fails with `E2BIG`; a file also keeps the prompt out of `ps`. The file is in a
+directory of its own under the OS temporary directory (`TMPDIR`), directory `0700`
+and file `0600`, and is removed when the command has exited (an abort or idle
+timeout rejects the call before that). It holds the prompt in plain text until
+then, and is left behind if the host process is killed, crashes or ends before it
+has seen the command exit. If it cannot be written, no command is started and the call
+fails with `could not run the claude CLI — could not write the system prompt file
+under …`: make `TMPDIR` a writable directory with free space. If it cannot be
+removed, the call's outcome is unchanged and a warning names the directory to
+delete.
+
 ## Naming a model
 
 Every call takes a `modelClass` (`'reasoning' | 'drafting' | 'extraction'`,
