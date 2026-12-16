@@ -110,7 +110,7 @@
  * compares the names in every `init` event's `tools` the command sends, as a
  * set, with the expected `mcp__llm-tools__<tool>` names, and the first turn
  * must be preceded by one. One more, one fewer, or an `assistant`/`result`
- * event before any `init` fails the turn with
+ * event or a tool call before any `init` fails the turn with
  * {@link CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE}, kills the process and drops
  * the session: it fails closed, never retries, never falls back to other
  * flags (which flags to try is a change to this library, made by a person who
@@ -448,8 +448,8 @@ export const CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE = 'CLAUDE_CLI_SESSION_TOOLS_
  * `'tools-mismatch'` (an `init` listed other tools), `'init-unreadable'` (an
  * `init` came but its `tools` could not be read), `'failed-before-init'` (a
  * `result` with `is_error: true` came before any `init`: likely a start-up or
- * login failure) and `'no-init'` (any other `assistant` or `result` came
- * before any `init`). A process that exits before sending any event keeps its
+ * login failure) and `'no-init'` (any other `assistant` or `result` event, or
+ * a tool call, came before any `init`). A process that exits before sending any event keeps its
  * own error, which names the exit code or signal. The check compares names as
  * a set, so a declared name listed twice is accepted: it gives the model no
  * further tool. The message holds no text of the command beyond its version
@@ -524,7 +524,11 @@ function toolsMismatchError(
  * header for why each stream-json flag is here.
  *
  * `bridge` is `null` for a session with no tools, whose flags are the
- * single-shot path's (see index.ts's header). With one, it carries the bridge's
+ * single-shot path's (see index.ts's header): `--disallowedTools "*"`, which the
+ * third probe in `runSessionTurn`'s WIRE-SHAPE VERIFICATION HISTORY saw
+ * report `"tools":[]` on all three `init` events, on a version not recorded.
+ * The set with tools differs; see this file's SECURITY CORRECTION section.
+ * With one, it carries the bridge's
  * config path and the declared tool names, and the flags are the set below. What a flag of the command does has
  * changed between its versions, so these are the MEANS and `handleStreamLine`'s
  * check of the `init` event is what is trusted. The 2.1.339 trial of 16 Dec
@@ -578,10 +582,7 @@ function buildSessionArgs(
       '--no-session-persistence'
     );
   } else {
-    // CONFIRMED (three real invocations — see wave 2b's header) to
-    // remove every built-in tool from context entirely. This is the
-    // tool-free session's set only; with tools, see this file's SECURITY
-    // CORRECTION section.
+    // The tool-free session's set only; why, in this function's doc comment.
     args.push('--disallowedTools', '*', '--strict-mcp-config');
     args.push('--no-session-persistence', '--safe-mode');
   }
@@ -640,6 +641,30 @@ function failToolCheck(
   });
 }
 
+/** What the model is told when a tool call is refused: fixed, so nothing of the
+ * session reaches it. */
+const TOOL_CALL_BEFORE_INIT_REFUSAL =
+  "claude-cli: tool call refused: this session's tools have not been checked";
+
+/** Wrap the caller's executor so it runs only after the session's `init` has
+ * been checked. A call before that is refused, not held: the command sends
+ * `init` before anything else, so a call ahead of it is a session that is not
+ * what it should be. The turn fails as `no-init` (the same remedy as an early
+ * `assistant`/`result` event, so the error does not say which tripped it), the
+ * process is ended, and the throw makes the bridge answer `isError`.
+ *
+ * Threats considered: a call racing ahead of `init`; repeated early calls,
+ * which refuse the session once (`failToolCheck` sets `refusal` and disarms the
+ * bridge synchronously, so a later call is answered by the disarmed bridge);
+ * and what the model learns, which is only {@link TOOL_CALL_BEFORE_INIT_REFUSAL}. */
+function gateOnInitCheck(session: HeldSession, executor: ToolExecutor): ToolExecutor {
+  return (toolUse) => {
+    if (session.initChecked) return executor(toolUse);
+    if (!session.refusal) failToolCheck(session, null, 'no-init');
+    throw new Error(TOOL_CALL_BEFORE_INIT_REFUSAL);
+  };
+}
+
 /** How long a refused session waits for the command's version before its
  * error is built with the version unknown.
  *
@@ -674,7 +699,8 @@ function versionWithinBound(): Promise<string | undefined> {
  * For a session with tools, the `system`/`init` event's tool names are
  * checked first (see this file's SECURITY CORRECTION section): every `init`
  * the command sends is checked, and an `assistant` or `result` event before
- * any matching `init` is refused too. A later turn with no fresh `init` is
+ * any matching `init` is refused too (as is a tool call, by
+ * `gateOnInitCheck`). A later turn with no fresh `init` is
  * not: the tool set is fixed at spawn. Other event types
  * (echoed `user` turns, partial `stream_event`s, …) are observed and
  * discarded — only `assistant` (counted, as this transport's proxy for "an
@@ -1123,7 +1149,8 @@ export interface SessionTurnResult {
  * Run one turn on a held session — spawning or reusing the process
  * behind `options.session` (via `getOrCreateSession`, wave 2a), arming
  * the tool bridge (if `options.tools` is non-empty) for the caller's
- * executor, writing the turn, and resolving once a terminal `result`
+ * executor, which runs only once the session's `init` has been checked
+ * (`gateOnInitCheck`), writing the turn, and resolving once a terminal `result`
  * event arrives (or the per-turn watchdog / an abort fires first).
  */
 export async function runSessionTurn(options: SessionTurnOptions): Promise<SessionTurnResult> {
@@ -1161,7 +1188,7 @@ export async function runSessionTurn(options: SessionTurnOptions): Promise<Sessi
 
   let armed: ArmedTurnState | null = null;
   if (session.bridge && options.executor) {
-    armed = session.bridge.arm(options.executor, options.maxToolCalls);
+    armed = session.bridge.arm(gateOnInitCheck(session, options.executor), options.maxToolCalls);
   }
 
   let envelope: { raw: ClaudeCliStreamResultEnvelope; assistantEventCount: number };

@@ -301,7 +301,10 @@ export async function createToolBridge(tools: ToolDef[]): Promise<ToolBridge> {
       socket.write(JSON.stringify({ id: parsed.id, result }) + '\n');
     };
 
-    if (!current) {
+    // Read once: the call records into the turn it was armed for, even if
+    // `close()` or a later `arm()` replaces `current` while the executor runs.
+    const turn = current;
+    if (!turn) {
       respond({
         content: [{ type: 'text', text: 'no tool call is expected right now' }],
         isError: true,
@@ -311,16 +314,16 @@ export async function createToolBridge(tools: ToolDef[]): Promise<ToolBridge> {
 
     const toolUse: ToolUse = { id: parsed.id, name: parsed.name, input: parsed.arguments ?? {} };
 
-    if (current.toolUses.length >= current.maxToolCalls) {
+    if (turn.toolUses.length >= turn.maxToolCalls) {
       const content =
         'tool-call budget exhausted for this turn — answer now without further tool calls';
-      current.toolUses.push(toolUse);
-      current.toolResults.push({ toolUseId: toolUse.id, content, isError: true });
+      turn.toolUses.push(toolUse);
+      turn.toolResults.push({ toolUseId: toolUse.id, content, isError: true });
       respond({ content: [{ type: 'text', text: content }], isError: true });
       return;
     }
 
-    current.toolUses.push(toolUse);
+    turn.toolUses.push(toolUse);
     let content: string;
     let isError = false;
     try {
@@ -334,14 +337,14 @@ export async function createToolBridge(tools: ToolDef[]): Promise<ToolBridge> {
       // detached (`void handleRequest(...)`, above), so a throw here
       // would be an unhandled rejection rather than something a caller
       // catches.
-      content = collapseContentToText('claude-cli', await current.executor(toolUse));
+      content = collapseContentToText('claude-cli', await turn.executor(toolUse));
     } catch (err) {
       // UnsupportedContentBlockError extends Error, so its named message
       // (provider + blockType) is already what reaches the model here.
       content = err instanceof Error ? err.message : String(err);
       isError = true;
     }
-    current.toolResults.push({ toolUseId: toolUse.id, content, isError });
+    turn.toolResults.push({ toolUseId: toolUse.id, content, isError });
     respond({ content: [{ type: 'text', text: content }], isError });
   }
 

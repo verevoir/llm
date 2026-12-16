@@ -718,11 +718,8 @@ function determinePrimaryModel(
   return { model: u.canonicalModel ?? key, sawMultipleModels: entries.length > 1, breakdown };
 }
 
-// The substrate version cache lives in version.ts (the held-session check in
-// session.ts needs it too, and index.ts imports session.ts); the probe it
-// caches is registered below, after `runClaudeCli`. There is NO version field
-// anywhere in the real payload, so that `claude --version` run is the ONLY
-// source of substrateVersion.
+// The version cache, and why it lives apart, is in version.ts's header; its
+// probe is registered below, after `runClaudeCli`.
 
 import {
   GEN_AI_PROVIDER_ANTHROPIC,
