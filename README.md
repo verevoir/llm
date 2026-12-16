@@ -175,11 +175,16 @@ with:
 and its working directory is the system prompt file's own `0700` directory,
 which holds nothing else for `project` settings to load. A session with no tools
 has the single-shot flags and the temporary directory, and is not checked. The
-evidence for the flags is a trial of `claude` 2.1.339 on 16 Dec 2026, which read
+evidence for the flags other than the naming of several tools is a trial of `claude` 2.1.339 on 16 Dec 2026, which read
 the `tools` and `mcp_servers` of the command's `init` event under four flag
 sets (three of which are recorded in the story and named here: the library's
 flags, those without `--safe-mode`, and the set above), and the opt-in live test
 `src/claude-cli/session.integration.test.ts` (`RUN_CLAUDE_CLI_INTEGRATION_TEST=1`).
+That `--allowedTools` admits two names given this way rests on a second trial,
+outside this repository, on 16 Dec 2026: one turn through the library as built
+at this base, on claude 2.1.339, with a session declaring two tools; the init
+event listed exactly the two, and the model called each. And on the live test's
+two-tool case (case 1b in the same file).
 
 **What a flag of the command does has changed between its versions more than
 once** (`--tools ""` read as "not set" on the version of the 0.26.3 correction; on 2.1.339 `--disallowedTools "*"`

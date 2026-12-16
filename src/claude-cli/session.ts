@@ -550,7 +550,11 @@ function toolsMismatchError(
  *    as "not set" on another version).
  *  - `--allowedTools <each name>`: the bridge's tools need no permission prompt.
  *    The names are separate arguments ending at `--setting-sources`; that the
- *    command parses the list that way rests on the trial and the live test.
+ *    command admits two names given this way rests on a second trial, outside
+ *    this repository, on 16 Dec 2026: one turn through the library as built at
+ *    this base, on claude 2.1.339, with a session declaring two tools; the init
+ *    event listed exactly the two, and the model called each. And on the opt-in
+ *    live test's two-tool case (session.integration.test.ts, case 1b).
  *  - `--setting-sources project`: meant to leave out user and local settings,
  *    so no user hooks, permissions or enabled plugins. UNCONFIRMED beyond what
  *    the opt-in live test (session.integration.test.ts) reads. `project`

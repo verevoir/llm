@@ -32,7 +32,9 @@ import type { ToolDef, ToolUse } from '../index.js';
  * beside the 2.1.339 trial of 16 Dec 2026, for the flags `buildSessionArgs`
  * (session.ts) spawns it with. What a flag of the command does has changed
  * between its versions, so this is what to run, with the installed command,
- * before trusting a new version with those flags.
+ * before trusting a new version with those flags. Case 1b (two tools) is, with
+ * the second trial of 16 Dec 2026, the evidence for `--allowedTools` naming
+ * several tools.
  *
  * OPT-IN, like chat.integration.test.ts and for the same reasons: it spends
  * real usage, so it needs `RUN_CLAUDE_CLI_INTEGRATION_TEST=1`, and it is
@@ -49,7 +51,7 @@ const OPTED_IN = process.env.RUN_CLAUDE_CLI_INTEGRATION_TEST === '1';
  * it makes no model call. */
 const VERSION_CHECK_TIMEOUT_MS = 10_000;
 
-/** How long one live case's turn may take: one turn with one tool call on the
+/** How long one live case's turn may take: one turn with one or two tool calls on the
  * real command, plus headroom. Source: judgement, NOT measured. Too low: a
  * live case fails on a slow turn. Too high: a hung command holds the opt-in
  * run for that long. To re-derive: time case 1 on the installed command and
@@ -73,6 +75,12 @@ const ECHO_TOOL: ToolDef = {
   input_schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
 };
 
+const SHOUT_TOOL: ToolDef = {
+  name: 'shout',
+  description: 'Returns the text it is given. Call it once with the text "pong".',
+  input_schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+};
+
 interface InitEvent {
   tools?: unknown;
   mcp_servers?: { name?: string }[];
@@ -93,15 +101,21 @@ function initEvents(): InitEvent[] {
   return events;
 }
 
-/** One turn on a throwaway session with the echo tool, asked to call it. A
- * rejection is returned, not thrown: some cases look only at the `init`. */
-async function runOneTurn() {
+/** One turn on a throwaway session with the given tools (the echo tool by
+ * default), asked to call them. A rejection is returned, not thrown: some cases
+ * look only at the `init`. */
+async function runOneTurn(
+  { tools, request }: { tools: ToolDef[]; request: string } = {
+    tools: [ECHO_TOOL],
+    request: 'Call the echo tool with the text "ping", then say done.',
+  }
+) {
   stdoutOfSessions.length = 0;
   const toolUses: ToolUse[] = [];
   const outcome = await chatWithToolLoop({
-    systemPrompt: 'You are a test fixture. Use the echo tool when asked, then say done.',
-    turns: [{ role: 'user', content: 'Call the echo tool with the text "ping", then say done.' }],
-    tools: [ECHO_TOOL],
+    systemPrompt: 'You are a test fixture. Use the tools when asked, then say done.',
+    turns: [{ role: 'user', content: request }],
+    tools,
     executor: async (use) => {
       toolUses.push(use);
       return String((use.input as { text?: unknown }).text ?? '');
@@ -156,6 +170,27 @@ describe.skipIf(!OPTED_IN)(
 
       it('the model calls the bridge tool', () => {
         expect(run.toolUses.map((use) => use.name)).toEqual(['echo']);
+      });
+    });
+
+    describe.skipIf(!CLAUDE_RUNNABLE)('case 1b: the bridge with two tools', () => {
+      let run: Awaited<ReturnType<typeof runOneTurn>>;
+      beforeAll(async () => {
+        run = await runOneTurn({
+          tools: [ECHO_TOOL, SHOUT_TOOL],
+          request:
+            'Call the echo tool with the text "ping", then the shout tool with the text "pong", then say done.',
+        });
+      }, LIVE_TURN_TIMEOUT_MS);
+
+      it('a session with two tools lists exactly the two bridge tools in its one init', () => {
+        expect(
+          run.inits.map((init) => (Array.isArray(init.tools) ? [...init.tools].sort() : init.tools))
+        ).toEqual([['mcp__llm-tools__echo', 'mcp__llm-tools__shout']]);
+      });
+
+      it('the model calls each of the two tools', () => {
+        expect([...new Set(run.toolUses.map((use) => use.name))].sort()).toEqual(['echo', 'shout']);
       });
     });
 
