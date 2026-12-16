@@ -189,7 +189,10 @@ event the command sends is compared, by the names in `tools`, with the expected
 `mcp__llm-tools__<tool>` names as a set, and the first turn must be preceded by
 one; one more, one fewer, or an `assistant` or `result` event or a tool call
 before any `init`, fails the turn (see "What is new on a thrown error", under Failures) and
-ends the process. A later turn with no fresh `init` is not refused, as the tool
+ends the process. No tool call runs before the first `init` check has passed or
+after the session has been refused. Such a call is answered `isError` with a
+fixed text and never reaches the executor. Any close of the session disarms the
+bridge at once, and only an executor already started completes. A later turn with no fresh `init` is not refused, as the tool
 set is fixed at spawn. There is no retry and no fallback to other flags.
 
 **What the machine's own configuration can still do.** User and local settings,
@@ -329,8 +332,8 @@ are the additions:
   `result` with `is_error: true` came before any `init`, likely a start-up or
   login failure: check that `claude` runs and is logged in from the same
   environment) and `'no-init'` (any other `assistant` or `result`, or a tool call,
-  came before any `init`; such a call is refused and never reaches the
-  executor). None repeats the command's own text. A process that exits
+  came before any `init`; such a call, like any after the session has been
+  refused, is answered `isError` and never reaches the executor). None repeats the command's own text. A process that exits
   before sending any event keeps its own error, which names the exit code or
   signal. The error is not retryable. For `'tools-mismatch'`, `'init-unreadable'`
   and `'no-init'` the remedy is to use a `claude` version the check passes on,

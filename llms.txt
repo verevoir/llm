@@ -304,7 +304,14 @@ tools rejects with `.code === 'CLAUDE_CLI_SESSION_TOOLS_MISMATCH'`
 `ClaudeCliSessionToolsMismatchError`), classified `other`, not retryable. It
 carries `cliVersion` (`string | undefined`), `unexpectedTools`, `missingTools`
 and `reason`: `'tools-mismatch'`, `'init-unreadable'`, `'failed-before-init'`
-or `'no-init'`.
+or `'no-init'`. No tool call runs before the first `init` check has passed or
+after the session has been refused. Such a call is answered `isError` with a
+fixed text and never reaches the executor. Any close of the session disarms the
+bridge at once, and only an executor already started completes. Unconfirmed:
+user and local settings are meant to be excluded by `--setting-sources project`
+until the opt-in live test `src/claude-cli/session.integration.test.ts` is run;
+`--no-session-persistence` has no observed effect; managed policy settings are
+not skipped.
 
 Retries on the adapters that send through the Anthropic SDK (`/anthropic`,
 `/vertex`) or the `openai` SDK (`/openai`, `/deepseek`, `/samba`, `/mistral`,
