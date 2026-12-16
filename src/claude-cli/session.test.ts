@@ -120,17 +120,6 @@ const initLine = (names: string[]) => ({
   mcp_servers: [],
 });
 
-/** Yield to the event loop until `cond` holds — for a condition with no
- * signal to await (a turn's write has one: the stand-in's `firstWrite`). The 1000
- * iterations bound the polling so a condition that never holds fails
- * loudly rather than hanging: too low and a slow but correct set-up fails,
- * too high and a hang takes longer to report. Chosen by judgement, as
- * many times over what set-up takes as is cheap to wait. */
-async function until(cond: () => boolean): Promise<void> {
-  for (let i = 0; i < 1000 && !cond(); i++) await new Promise((r) => setImmediate(r));
-  if (!cond()) throw new Error('test setup: the condition never held');
-}
-
 const rejectionOf = (turn: Promise<unknown>) =>
   turn.then(
     () => {
@@ -286,6 +275,19 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       });
     });
 
+    /** Resolves once the real `rm` of `dir` has finished, whether it succeeded
+     * or failed. Every other path goes straight to the real `rm`. */
+    const removalSettled = (dir: string) =>
+      new Promise<void>((resolve) => {
+        vi.mocked(rm).mockImplementation(async (path, options) => {
+          try {
+            return await realRm(path, options);
+          } finally {
+            if (path === dir) resolve();
+          }
+        });
+      });
+
     type Ending = (child: FakeClaudeChild, handle: ReturnType<typeof createSession>) => unknown;
 
     it.each<[string, Ending]>([
@@ -305,10 +307,12 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       'removes the system prompt directory once the held session ends — %s',
       async (_name, end) => {
         const { child, handle, atSpawn } = await startSession();
+        const removed = removalSettled(atSpawn.dir);
 
         await end(child, handle);
 
-        await vi.waitFor(() => expect(existsSync(atSpawn.dir)).toBe(false));
+        await removed;
+        expect(existsSync(atSpawn.dir)).toBe(false);
       }
     );
 
@@ -367,7 +371,11 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
     });
 
     it('warns naming the directory, and raises nothing, when it cannot be removed after the held process exits', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let resolveWarned!: () => void;
+      const warned = new Promise<void>((resolve) => {
+        resolveWarned = resolve;
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => resolveWarned());
       const { child, atSpawn } = await startSession();
       vi.mocked(rm).mockImplementation(async (path, options) => {
         if (String(path).includes('claude-cli-system-prompt-')) {
@@ -381,9 +389,8 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
       try {
         child.emit('close', 1, null);
-        await vi.waitFor(() =>
-          expect(warn).toHaveBeenCalledWith(expect.stringContaining(atSpawn.dir))
-        );
+        await warned;
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(atSpawn.dir));
         // Node reports an unhandled rejection only after the microtask queue
         // has drained, which one macrotask turn guarantees.
         await new Promise((resolve) => setImmediate(resolve));
@@ -622,7 +629,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       // inferring it from child.kill's call count (closeSession kills
       // the process either way), but by asking node:events directly
       // whether the listener is still attached to the signal.
-      const { child, written } = fakeChild();
+      const { child, wrote } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
       const controller = new AbortController();
@@ -638,7 +645,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       // Let the turn's async setup actually land — stdin written,
       // session.pending set, abort listener registered — before killing
       // the session out from under it.
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
 
       await closeSession(session);
@@ -811,7 +818,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
     const startedTurns: {
       session: ReturnType<typeof createSession>;
       turn: Promise<unknown>;
-      firstWrite: Promise<void>;
+      wrote: (n: number) => Promise<void>;
     }[] = [];
 
     /** Resolves when the turn settles either way; handles its rejection. */
@@ -822,8 +829,8 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       );
 
     afterEach(async () => {
-      for (const { session, turn, firstWrite } of startedTurns) {
-        await Promise.race([firstWrite, settled(turn)]);
+      for (const { session, turn, wrote } of startedTurns) {
+        await Promise.race([wrote(1), settled(turn)]);
         await closeSession(session);
         await settled(turn);
       }
@@ -865,9 +872,9 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         },
         maxToolCalls: 5,
       });
-      startedTurns.push({ session, turn, firstWrite: fake.firstWrite });
+      startedTurns.push({ session, turn, wrote: fake.wrote });
       await Promise.race([
-        fake.firstWrite,
+        fake.wrote(1),
         turn.then(
           () => {
             throw new Error('test setup: the turn settled before writing its message');
@@ -1098,7 +1105,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       probe();
       const session = createSession();
       const turn = startToolTurn(session);
-      void until(() => fake.written.length === 1).then(() => lines.forEach(fake.emitLine));
+      void fake.wrote(1).then(() => lines.forEach(fake.emitLine));
       return { ...fake, session, turn };
     }
 
@@ -1177,7 +1184,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       const first = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
       await first.turn;
       const second = startToolTurn(first.session);
-      void until(() => first.written.length === 2).then(() => {
+      void first.wrote(2).then(() => {
         first.emitLine(initLine([ECHO_NAME, 'Bash']));
         first.emitLine(RESULT);
       });
@@ -1266,8 +1273,8 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         });
         queueVersion();
 
+        // session.ts decides warn-or-reject in one callback, before the rejection reaches here.
         const err = await rejectionOf(startToolTurn(createSession()));
-        await new Promise((resolve) => setTimeout(resolve, 0));
 
         expect({
           code: err.code,
@@ -1297,7 +1304,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       const first = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
       await first.turn;
       const second = startToolTurn(first.session);
-      void until(() => first.written.length === 2).then(() => first.emitLine(RESULT));
+      void first.wrote(2).then(() => first.emitLine(RESULT));
 
       await expect(second).resolves.toMatchObject({ text: 'ok' });
     });
@@ -1360,7 +1367,11 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
     });
 
     it('a mismatching init with no turn pending is logged with the code and the reason but no tool name or version', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let resolveWarned!: () => void;
+      const warned = new Promise<void>((resolve) => {
+        resolveWarned = resolve;
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => resolveWarned());
       try {
         const { child, emitLine } = fakeChild();
         mockSpawn.mockImplementationOnce(() => child);
@@ -1373,7 +1384,8 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
         emitLine(initLine([ECHO_NAME, 'Bash']));
 
-        await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+        await warned;
+        expect(warn).toHaveBeenCalledTimes(1);
         const logged = String(warn.mock.calls[0][0]);
         expect({
           startsWithCode: logged.startsWith(`${CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE}: `),
@@ -1390,8 +1402,8 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       try {
         const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
 
+        // session.ts decides warn-or-reject in one callback, before the rejection reaches here.
         const err = await rejectionOf(turn);
-        await new Promise((resolve) => setTimeout(resolve, 0));
 
         expect({ reason: err.reason, warned: warn.mock.calls.length }).toEqual({
           reason: 'tools-mismatch',
@@ -1438,16 +1450,23 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
     ) {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const probe = fakeChild();
+      let resolveProbeSpawned!: () => void;
+      const probeSpawned = new Promise<void>((resolve) => {
+        resolveProbeSpawned = resolve;
+      });
       try {
         const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT], () =>
-          mockSpawn.mockImplementationOnce(() => probe.child)
+          mockSpawn.mockImplementationOnce(() => {
+            resolveProbeSpawned();
+            return probe.child;
+          })
         );
         let settled = false;
         void turn.then(
           () => (settled = true),
           () => (settled = true)
         );
-        await until(() => mockSpawn.mock.calls.length === 2);
+        await probeSpawned;
         await body(turn, () => settled);
       } finally {
         vi.useRealTimers();
@@ -1485,7 +1504,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
     // `--strict-mcp-config`/`--safe-mode`/`--disallowedTools *` cases and the
     // full-argv case near the top of this file, its cwd by the `tmpdir()` case.
     it('a session with no tools runs its turn without being checked, whatever its init lists', async () => {
-      const { child, written, emitLine } = fakeChild();
+      const { child, wrote, emitLine } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const turn = runSessionTurn({
         session: createSession(),
@@ -1494,7 +1513,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       });
-      void until(() => written.length === 1).then(() => {
+      void wrote(1).then(() => {
         emitLine(initLine(['Bash']));
         emitLine(RESULT);
       });
@@ -1506,7 +1525,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
   describe('the per-turn watchdog', () => {
     it('kills the process and refuses rather than hanging when no terminal result event ever arrives', async () => {
       vi.useFakeTimers();
-      const { child, written } = fakeChild();
+      const { child, wrote } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -1519,7 +1538,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       });
       // Nothing ever arrives on stdout for this turn.
       const assertion = expect(pending).rejects.toThrow(/timed out/);
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       await vi.advanceTimersByTimeAsync(SESSION_TURN_TIMEOUT_MS + 1);
       await assertion;
       expect(child.kill).toHaveBeenCalledTimes(1);
@@ -1527,7 +1546,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
     it('the timeout rejection is a plain Error carrying a code to recognise it by, which classifies as a timeout', async () => {
       vi.useFakeTimers();
-      const { child, written } = fakeChild();
+      const { child, wrote } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -1538,7 +1557,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       }).catch((e: unknown) => e);
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       await vi.advanceTimersByTimeAsync(SESSION_TURN_TIMEOUT_MS + 1);
       const rejection = await settled;
 
@@ -1881,7 +1900,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
   describe('bounds', () => {
     it("does not evict a session while a turn is still in flight, even past the idle timeout — only the per-turn watchdog governs a turn's own length", async () => {
       vi.useFakeTimers();
-      const { child, written, emitLine } = fakeChild();
+      const { child, wrote, emitLine } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -1892,7 +1911,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       });
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       // Advance well past the idle timeout while the turn is still pending —
       // a long single turn must stay safe; only a long GAP between turns
       // should ever trip the idle timer.
@@ -1906,7 +1925,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
     it('resumes the idle countdown only once a turn settles, so a gap AFTER that point does evict', async () => {
       vi.useFakeTimers();
-      const { child, written, emitLine } = fakeChild();
+      const { child, wrote, emitLine } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -1917,7 +1936,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       });
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       emitLine({ type: 'result', result: 'first' });
       await p1;
 
@@ -1970,7 +1989,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       // turn starts — the least-recently-used entry once SESSION_MAX_HELD
       // more sessions land after it, which is exactly what
       // evictOverCapacity picks, with NO check for an in-flight turn.
-      const { child: victimChild, written } = fakeChild();
+      const { child: victimChild, wrote } = fakeChild();
       mockSpawn.mockImplementationOnce(() => victimChild);
       const victim = createSession();
       const controller = new AbortController();
@@ -1982,7 +2001,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         maxToolCalls: 0,
         signal: controller.signal,
       });
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
 
       // Fill up to (but not over) the cap with idle sessions — `victim`

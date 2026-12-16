@@ -54,22 +54,27 @@ export type FakeClaudeChild = EventEmitter & {
  * EventEmitters, as the adapter reads them; `stdin.write` records each write
  * in `written`; `stdin.end` and `stdin.on` do nothing; `kill` is a spy. The
  * test emits the output and the `close` itself, or through `emitLine` (one
- * stream-json line) and `emitRaw` (stdout text as given). `firstWrite`
- * resolves on the first `stdin.write`.
+ * stream-json line) and `emitRaw` (stdout text as given). `wrote(n)`
+ * resolves once `n` writes have been made, at once if they already have, so a
+ * test awaits the write rather than polling `written`.
  */
 export function fakeClaudeChild() {
   const written: string[] = [];
-  let resolveFirstWrite!: () => void;
-  const firstWrite = new Promise<void>((resolve) => {
-    resolveFirstWrite = resolve;
-  });
+  let waiters: { n: number; resolve: () => void }[] = [];
+  const wrote = (n: number): Promise<void> => {
+    if (written.length >= n) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      waiters.push({ n, resolve });
+    });
+  };
   const child = Object.assign(new EventEmitter(), {
     stdout: new EventEmitter(),
     stderr: new EventEmitter(),
     stdin: {
       write: (s: string) => {
         written.push(s);
-        resolveFirstWrite();
+        for (const waiter of waiters) if (waiter.n <= written.length) waiter.resolve();
+        waiters = waiters.filter((waiter) => waiter.n > written.length);
       },
       end: () => {},
       on: () => {},
@@ -79,7 +84,7 @@ export function fakeClaudeChild() {
   return {
     child,
     written,
-    firstWrite,
+    wrote,
     emitLine: (obj: unknown) => child.stdout.emit('data', Buffer.from(JSON.stringify(obj) + '\n')),
     emitRaw: (text: string) => child.stdout.emit('data', Buffer.from(text)),
   };
