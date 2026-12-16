@@ -1,13 +1,13 @@
 /**
  * @verevoir/llm/claude-cli — the embedded MCP tool bridge.
  *
- * A held session with tools is spawned with `--tools ""` (no built-in tool)
- * and `--strict-mcp-config`, which limits the *set* of MCP servers a call can
+ * A held session with tools is spawned with `--tools ""` (no built-in tool on
+ * 2.1.339) and `--strict-mcp-config`, which limits the *set* of MCP servers a call can
  * reach to exactly the one named here, never anything from the caller's own
  * machine-wide or project configuration. What a flag of the command does has
  * changed between its versions, so session.ts CHECKS every `init` event the
- * command sends rather than trusting the flags — see its SECURITY
- * CORRECTION paragraph for the flags and the evidence.
+ * command sends rather than trusting the flags — see
+ * docs/claude-cli-held-session.md for the flags and the evidence.
  *
  * This module generates, per held session, a tiny stdio MCP SERVER — a
  * throwaway Node script written to a temp file — that `claude` itself
@@ -41,8 +41,8 @@
  * (talking to `claude`) has to match a spec neither side of this
  * repository controls.
  *
- * The flags, the 2.1.339 evidence for them and the check of the command's
- * `init` event are in `session.ts`'s SECURITY CORRECTION section.
+ * `session.ts` builds the flags and checks the command's `init` event.
+ * Evidence and history: docs/claude-cli-held-session.md
  *
  * WHAT DEPENDS ON THIS MODULE, AND WHAT DOES NOT — read this before
  * assuming a broader change: this module's only imports are Node

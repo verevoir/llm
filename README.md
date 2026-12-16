@@ -163,32 +163,21 @@ caller's, through the embedded bridge) is given exactly those tools and is
 checked to have been (every `init` the command sends is checked). It is spawned
 with:
 
-| Flag                                     | Admits or excludes                                                                        |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `--tools ""`                             | excludes every built-in tool (on 2.1.339; the 0.26.3 correction saw it read as "not set") |
-| `--allowedTools` naming each bridge tool | admits the bridge's tools without a prompt                                                |
-| `--setting-sources project`              | meant to exclude user and local settings, hooks, permissions and plugins (unconfirmed)    |
-| `--strict-mcp-config`, `--mcp-config`    | admits only the bridge as an MCP server                                                   |
-| `--no-session-persistence`               | asks the command to keep no session history (its effect is not observed here)             |
-| no `--safe-mode`                         | on 2.1.339 it switches the bridge off, so it is left out                                  |
+| Flag                                     | Admits or excludes                                                                             |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `--tools ""`                             | excludes every built-in tool on 2.1.339 (the check catches a version that reads it as not set) |
+| `--allowedTools` naming each bridge tool | admits the bridge's tools without a prompt                                                     |
+| `--setting-sources project`              | meant to exclude user and local settings, hooks, permissions and plugins (unconfirmed)         |
+| `--strict-mcp-config`, `--mcp-config`    | admits only the bridge as an MCP server                                                        |
+| `--no-session-persistence`               | asks the command to keep no session history (its effect is not observed here)                  |
+| no `--safe-mode`                         | left out: on 2.1.339 it switches the bridge off                                                |
 
 and its working directory is the system prompt file's own `0700` directory,
 which holds nothing else for `project` settings to load. A session with no tools
-has the single-shot flags and the temporary directory, and is not checked. The
-evidence for the flags other than the naming of several tools is a trial of `claude` 2.1.339 on 16 Dec 2026, which read
-the `tools` and `mcp_servers` of the command's `init` event under four flag
-sets (three of which are recorded in the story and named here: the library's
-flags, those without `--safe-mode`, and the set above), and the opt-in live test
-`src/claude-cli/session.integration.test.ts` (`RUN_CLAUDE_CLI_INTEGRATION_TEST=1`).
-That `--allowedTools` admits two names given this way rests on a second trial,
-outside this repository, on 16 Dec 2026: one turn through the library as built
-at this base, on claude 2.1.339, with a session declaring two tools; the init
-event listed exactly the two, and the model called each. And on the live test's
-two-tool case (case 1b in the same file).
+has the single-shot flags and the temporary directory, and is not checked.
 
 **What a flag of the command does has changed between its versions more than
-once** (`--tools ""` read as "not set" on the version of the 0.26.3 correction; on 2.1.339 `--disallowedTools "*"`
-removes an MCP server's tools and `--safe-mode` switches MCP servers off), so
+once**, so
 the flags are the means and the check is what is trusted. Every `system`/`init`
 event the command sends is compared, by the names in `tools`, with the expected
 `mcp__llm-tools__<tool>` names as a set, and the first turn must be preceded by
@@ -200,22 +189,19 @@ fixed text and never reaches the executor. Any close of the session disarms the
 bridge at once, and only an executor already started completes. A later turn with no fresh `init` is not refused, as the tool
 set is fixed at spawn. There is no retry and no fallback to other flags.
 
-**What the machine's own configuration can still do.** User and local settings,
-with their hooks, permissions and plugins, are meant to be excluded by
-`--setting-sources project`. That is unconfirmed: the trial read only the
-`tools` and `mcp_servers` of the `init` event, and the opt-in live test plants
-a user hook and a user `deny` permission (not a plugin) and has to be run to
-confirm it. Project settings are looked for in the session's own empty `0700`
-directory; the live test also plants some in the parent directory, which cannot
-show that the command ever looks there. The one exception is managed policy
-settings, which can carry hooks:
-the command is not known to offer a flag that skips them, and skipping an
-administrator's enforced policy would defeat it. User memory
-(`~/.claude/CLAUDE.md`), CLAUDE.md files in parent directories, user skills and
-custom commands may load; they add text, not tools, and a tool any of them
-brought would fail the check. An MCP server that
-declares no tools is excluded by `--strict-mcp-config` and not checked at run
-time.
+**What is not confirmed about the machine's own configuration.** User and local
+settings, with their hooks, permissions and plugins, are meant to be excluded by
+`--setting-sources project`; that is unconfirmed. The one exception is managed
+policy settings, which can carry hooks: the command is not known to offer a flag
+that skips them, and skipping an administrator's enforced policy would defeat
+it. User memory (`~/.claude/CLAUDE.md`), CLAUDE.md files in parent directories,
+user skills and custom commands may load; they add text, not tools, and a tool
+any of them brought would fail the check. An MCP server that declares no tools
+is excluded by `--strict-mcp-config` and not checked at run time.
+
+Which flag was seen to do what, on which version, and the corrections made:
+[docs/claude-cli-held-session.md](docs/claude-cli-held-session.md). That
+document is in the repository and is not shipped in the installed package.
 
 ## Naming a model
 

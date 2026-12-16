@@ -25,10 +25,11 @@
  * path's spawn-per-call. A session with NO tools has the single-shot
  * path's flags (`--disallowedTools "*"` / `--strict-mcp-config` /
  * `--no-session-persistence` / `--safe-mode`, and no `--mcp-config`; see
- * index.ts's own file header for why each is there), runs in `tmpdir()`, and
- * is never checked, having no declared tools to compare. A session WITH tools gets a
- * different set, for the reasons in the SECURITY CORRECTION section below,
- * and `--mcp-config` names its own bridge (`mcp-bridge.ts`).
+ * docs/claude-cli-held-session.md#single-call-flags for why each is
+ * there), runs in `tmpdir()`, and
+ * is never checked, having no declared tools to compare. A session WITH tools gets
+ * its own set (`buildSessionArgs`), and `--mcp-config` names its own bridge
+ * (`mcp-bridge.ts`).
  *
  * THE SYSTEM PROMPT, MODEL, AND TOOL SET ARE FIXED AT SPAWN. `-p`'s
  * `--system-prompt-file` and `--model` are startup flags, not something a
@@ -80,83 +81,17 @@
  * either direction: get it wrong and someone pays in tokens re-warming a
  * cache, never in correctness.
  *
- * ══════════════════════════════════════════════════════════════════
- * SECURITY CORRECTION — WHAT `--tools ""` DOES DEPENDS ON THE COMMAND'S VERSION.
- * ══════════════════════════════════════════════════════════════════
- * On the version index.ts's SECURITY CORRECTION paragraph was confirmed
- * against (the 0.26.3 correction), `--tools` is a space-separated ALLOWLIST
- * and an empty string read as NOT SET, not as an empty list: every session
- * fell through to the CLI's own default built-in tool set. On 2.1.339 the
- * trial of 16 Dec 2026 saw `--tools ""` give an `init` event with no built-in
- * tool, so a session with tools passes it — and trusts the check below, not
- * that reading. Which versions lie between those two is not known.
- *
- * THE FIX HERE IS NOT "ZERO TOOLS", UNLIKE THE SINGLE-SHOT PATH — the
- * operator's own framing: "it is unlikely there will ever be no tools
- * for a conversation". The requirement on THIS path is the caller's own
- * tools and NOTHING ELSE: no built-in tool, no tool of another MCP server,
- * the bridge's tools (via the embedded bridge) reachable.
- *
- * THE FLAGS ARE THE MEANS. The 2.1.339 trial of 16 Dec 2026 read only the
- * `tools` and `mcp_servers` lists of the `init` event under four flag sets,
- * three of which are recorded in the story and named here (the library's flags,
- * those without `--safe-mode`, and the set this file spawns); on that version `--disallowedTools "*"` removes an MCP server's tools and
- * `--safe-mode` switches MCP servers off, so neither is passed with tools.
- * See `buildSessionArgs` for the one-line reason per flag.
- *
- * THE CHECK, NOT THE FLAGS, IS WHAT IS TRUSTED. What a flag of the command
- * does has changed between its versions more than once (`--tools ""` above;
- * `--disallowedTools "*"` and `--safe-mode` on 2.1.339). So `handleStreamLine`
- * compares the names in every `init` event's `tools` the command sends, as a
- * set, with the expected `mcp__llm-tools__<tool>` names, and the first turn
- * must be preceded by one. One more, one fewer, or an `assistant`/`result`
- * event or a tool call before any `init` fails the turn with
- * {@link CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE}, kills the process and drops
- * the session: it fails closed, never retries, never falls back to other
- * flags (which flags to try is a change to this library, made by a person who
- * has read what the command does). A later turn with no fresh `init` is not
- * refused: the tool set is fixed at spawn. Only names are read from the
- * event, and only names reach the error. A `result` with `is_error: true`
- * before any `init` (a start-up or login failure, say) is refused as
- * `failed-before-init` with its own remedy, and an `init` whose `tools` cannot
- * be read as `init-unreadable`; neither repeats the command's text. A process
- * that exits before sending any event keeps its own error, which names the
- * exit code or signal, as that is more useful to the caller than a `reason`.
- *
- * WHAT THE MACHINE'S OWN CONFIGURATION CAN STILL DO, in two parts.
- *  - What the story's "no user setting, hook or plugin" names: user and local
- *    settings, with their hooks, permissions and plugins, are meant to be
- *    excluded by `--setting-sources project`. UNCONFIRMED: the trial did not
- *    read them, and the opt-in live test (session.integration.test.ts) checks
- *    a user hook and a user `deny` permission, not plugins, and has to be run
- *    to confirm. Project settings are looked for in the session's own empty
- *    0700 directory; the live test also plants some in the parent directory,
- *    which cannot show that the command ever looks there. THE ONE EXCEPTION IS MANAGED POLICY
- *    SETTINGS, which can carry hooks: the command is not known to offer a
- *    flag that skips them, and skipping an administrator's enforced policy
- *    would defeat it, so they are left to apply.
- *  - What it does not name: user memory (`~/.claude/CLAUDE.md`), CLAUDE.md
- *    files in parent directories, user skills and custom commands may load.
- *    They add text, not tools, and a tool any of them brought would fail the
- *    check.
- *
- * Wire-shape verification history (three real operator-run probes
- * confirming multi-turn-on-one-process, `--disallowedTools "*"`
- * genuinely removing built-ins, and the terminal envelope's shape) is
- * recorded in full in wave 2b's header addition, next to
- * `runSessionTurn` and `ClaudeCliStreamResultEnvelope` — the pieces that
- * actually consume that confirmation. The `init` event's `tools` and
- * `mcp_servers` rest on the 2.1.339 trial of 16 Dec 2026 and on the
- * opt-in live test, not on those probes.
- *
- * The tool check in THIS file rests on the stream-json shape: a
- * `system`/`init` event whose `tools` is a list of names, `assistant` and
- * `result` events told apart by `type`, and `is_error` on a `result`.
- * If that shape changes the check fails closed: an unreadable `tools` is
- * refused as `init-unreadable`; an `init` never recognised leaves the
- * first `assistant` or `result` to be refused as `no-init`; and if those
- * events are not recognised either, the turn's watchdog ends it. No turn
- * runs before a matching `init` has been seen.
+ * HELD-SESSION TOOL CHECK. A session with tools is given exactly the caller's
+ * tools and nothing else. What a flag of the command does differs between its
+ * versions, so the flags (`buildSessionArgs`) are the means and the check is
+ * what is trusted: `handleStreamLine` compares the names in every `init`
+ * event's `tools`, as a set, with the expected `mcp__llm-tools__<tool>`
+ * names, and the first turn must be preceded by one. A failure is
+ * {@link CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE}: it fails closed, is never
+ * retried, ends the process and drops the session. Only names are read from
+ * the event. If the stream shape changes the check still fails closed
+ * (`init-unreadable`, `no-init`, or the turn's watchdog).
+ * Evidence and history: docs/claude-cli-held-session.md
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -236,23 +171,14 @@ interface HeldSession {
   /** The `mcp__<server>__<tool>` names the command must list in `init`;
    * empty for a session with no tools, which is never checked. */
   expectedTools: string[];
-  /** The one place that says whether a tool call may run: open only while the
-   * last check passed and the session has not been refused. `handleStreamLine`
-   * sets it when an `init` lists exactly `expectedTools`; `failToolCheck`
-   * clears it, first, for every reason, so a later mismatching `init` closes it
-   * too. It does not open again after a refusal: `closed` is set at the same
-   * time and `handleStreamLine` skips the check once it is set.
-   * `failToolCheck` is the only writer of `refusal`. The readers are the gate
-   * (`gateOnInitCheck`) and `handleStreamLine`'s early `assistant`/`result`
-   * check (`no-init`, `failed-before-init`). After a refusal the gate finds it
-   * clear and refuses, the early check is skipped because `closed` is set, and
-   * no `init` can set it again.
-   * Every close, refused or not, disarms the bridge at once, so no new call
-   * reaches the gate afterwards; only an executor already started completes
-   * (`mcp-bridge.test.ts`: a call in flight across `close()`).
-   * Always `false` for a session with no tools, which has nothing to check. */
+  /** Whether a tool call may run: open only while the last check passed and the
+   * session has not been refused. `handleStreamLine` sets it when an `init`
+   * lists exactly `expectedTools`; `failToolCheck` clears it, first, for every
+   * reason. It never reopens, as `closed` is set with the refusal. Always
+   * `false` for a session with no tools.
+   * Readers and close: docs/claude-cli-held-session.md#the-tool-gate */
   initChecked: boolean;
-  /** Set once the session has been refused; a turn that finds it rejects with it. */
+  /** Set once the session has been refused, only by `failToolCheck`; a turn that finds it rejects with it. */
   refusal: Promise<ClaudeCliSessionToolsMismatchError> | null;
   /** Set when a turn took `refusal`, so the refusal is not also logged. */
   refusalTaken: boolean;
@@ -267,8 +193,8 @@ interface HeldSession {
 }
 
 /** The stream-json turn's terminal `{"type":"result",...}` line — see
- * wave 2b's header addition for the real-invocation confirmation this
- * shape rests on. Declared here (not in wave 2b) because `PendingTurn`,
+ * docs/claude-cli-held-session.md#evidence for the real-invocation
+ * confirmation this shape rests on. Declared here (not in wave 2b) because `PendingTurn`,
  * above, needs it for `resolve`'s parameter type, and `handleStreamLine`
  * (below) is what actually parses a raw line into one. */
 interface ClaudeCliStreamResultEnvelope {
@@ -533,38 +459,21 @@ function toolsMismatchError(
 
 /** Flags for a held session's spawn — the streaming counterpart of
  * index.ts's own `buildArgs` for the single-shot path. The system prompt is
- * passed as a path (index.ts's SYSTEM PROMPT BY FILE paragraph). See this file's
- * header for why each stream-json flag is here.
+ * passed as a path (index.ts's SYSTEM PROMPT BY FILE paragraph).
  *
  * `bridge` is `null` for a session with no tools, whose flags are the
- * single-shot path's (see index.ts's header): `--disallowedTools "*"`, which the
- * third probe in `runSessionTurn`'s WIRE-SHAPE VERIFICATION HISTORY saw
- * report `"tools":[]` on all three `init` events, on a version not recorded.
- * The set with tools differs; see this file's SECURITY CORRECTION section.
- * With one, it carries the bridge's
- * config path and the declared tool names, and the flags are the set below. What a flag of the command does has
- * changed between its versions, so these are the MEANS and `handleStreamLine`'s
- * check of the `init` event is what is trusted. The 2.1.339 trial of 16 Dec
- * 2026 read only the `tools` and `mcp_servers` of the `init` event:
- *  - `--tools ""`: no built-in tool on 2.1.339 (the 0.26.3 correction saw it read
- *    as "not set" on another version).
+ * single-shot path's. With one it carries the MCP config path and the
+ * declared `mcp__llm-tools__<tool>` names. The flags are the means and
+ * `handleStreamLine`'s check of `init` is what is trusted:
+ *  - `--tools ""`: no built-in tool on 2.1.339 (read as "not set" on an
+ *    earlier version; the check catches that).
  *  - `--allowedTools <each name>`: the bridge's tools need no permission prompt.
- *    The names are separate arguments ending at `--setting-sources`; that the
- *    command admits two names given this way rests on a second trial, outside
- *    this repository, on 16 Dec 2026: one turn through the library as built at
- *    this base, on claude 2.1.339, with a session declaring two tools; the init
- *    event listed exactly the two, and the model called each. And on the opt-in
- *    live test's two-tool case (session.integration.test.ts, case 1b).
- *  - `--setting-sources project`: meant to leave out user and local settings,
- *    so no user hooks, permissions or enabled plugins. UNCONFIRMED beyond what
- *    the opt-in live test (session.integration.test.ts) reads. `project`
- *    rather than an empty list, which is unproven on 2.1.339; the spawn's cwd
- *    is the prompt file's own directory, which holds nothing for `project` to
- *    load.
+ *  - `--setting-sources project`: meant to leave out user and local settings.
  *  - `--strict-mcp-config` + `--mcp-config`: the bridge is the only MCP server.
  *  - `--no-session-persistence`: asks the command to keep no session history;
  *    its effect is not observed here.
- *  - no `--safe-mode`: on 2.1.339 it switches the bridge off. */
+ *  - no `--safe-mode`: on 2.1.339 it switches the bridge off.
+ * Evidence and history: docs/claude-cli-held-session.md */
 function buildSessionArgs(
   systemPromptPath: string,
   model: string | undefined,
@@ -582,7 +491,7 @@ function buildSessionArgs(
     // `-p --output-format stream-json` without this fails immediately
     // with "Error: When using --print, --output-format=stream-json
     // requires --verbose" (exit 1) before producing any stream-json line
-    // at all — see wave 2b's header for the invocation history.
+    // at all — see docs/claude-cli-held-session.md#single-call-flags.
     '--verbose',
   ];
   if (bridge) {
@@ -620,14 +529,12 @@ function readInitToolNames(evt: unknown): string[] | null {
 /** Refuse a session with tools whose tools were not seen to be exactly the
  * declared ones: fail closed. The pending turn is detached first so
  * `killHeld`'s generic "closed/evicted" rejection cannot win, then the process
- * is ended and the session dropped. The error needs the command's version,
- * read only now — a matching session never pays for it — so the turn is
- * rejected once that is known; with no turn pending only the code, the
- * session id and the reason are logged, so a session that vanished leaves its
- * cause without the command's output (version, tool names) in a log.
- *
- * Why not retry, or fall back to other flags: which flags to try is a change to
- * this library, made by a person who has read what the command does. */
+ * is ended and the session dropped. The version is read only now, so a session
+ * that matches never pays for it, and the turn is rejected once it is known.
+ * With no turn pending only the code, session id and reason are logged, so
+ * none of the command's output (version, tool names) reaches a log. No retry or fallback to other flags: which flags to
+ * try is a change to this library, made by a person who has read what the
+ * command does. */
 function failToolCheck(
   session: HeldSession,
   listed: string[] | null,
@@ -664,26 +571,13 @@ function failToolCheck(
 const TOOL_CALL_BEFORE_INIT_REFUSAL =
   "claude-cli: tool call refused: this session's tools have not been checked";
 
-/** Wrap the caller's executor so it runs only while the session's last `init`
- * check passed and the session has not been refused. A call before the first
- * check is refused, not held: the command sends
- * `init` before anything else, so a call ahead of it is a session that is not
- * what it should be. The turn fails as `no-init` (the same remedy as an early
- * `assistant`/`result` event, so the error does not say which tripped it), the
- * process is ended, and the throw makes the bridge answer `isError`.
- *
- * Threats considered: a call racing ahead of `init`; repeated early calls,
- * which refuse the session once (`failToolCheck` sets `refusal` and disarms the
- * bridge synchronously, so a later call is answered by the disarmed bridge);
- * a later `init` that does not match, and a refusal for any other reason
- * (`init-unreadable`, `no-init`, `failed-before-init`): each clears
- * `initChecked` in `failToolCheck`, so the call is refused like a call before
- * `init`, and `failToolCheck` is not called again because `refusal` is set.
- * When the gate opens and shuts is described on `HeldSession.initChecked`.
- * There are two layers: `killHeld` disarms the bridge synchronously, and the
- * gate refuses on its own, so a call that reaches it before the close has taken
- * effect still does not run. What the model learns is only
- * {@link TOOL_CALL_BEFORE_INIT_REFUSAL}. */
+/** Wrap the caller's executor so it runs only while `session.initChecked`. A
+ * call before the first check refuses the session once as `no-init`, and the
+ * throw makes the bridge answer `isError` with only
+ * {@link TOOL_CALL_BEFORE_INIT_REFUSAL}. Two layers: `killHeld` disarms the
+ * bridge, and this gate refuses on its own for a call that gets past a close
+ * not yet in effect. Threats and the gate's lifecycle:
+ * docs/claude-cli-held-session.md#the-tool-gate */
 function gateOnInitCheck(session: HeldSession, executor: ToolExecutor): ToolExecutor {
   return (toolUse) => {
     if (session.initChecked) return executor(toolUse);
@@ -696,19 +590,18 @@ function gateOnInitCheck(session: HeldSession, executor: ToolExecutor): ToolExec
  * error is built with the version unknown.
  *
  * Source: the 10 s bound `chat.integration.test.ts`'s preflight puts on
- * `claude --version`, chosen there for a test, NOT re-measured for this use.
- * `--version` makes no model call, so it is ample. The shared version probe
- * (version.ts) has only `runClaudeCli`'s 10-minute idle timeout, and a
- * refusal must not wait on that. Too high: a refusal is delayed by up to this
- * long when the command hangs. Too low: the error reports `unknown` and loses
- * its main diagnostic. The shared probe is left running, never killed here,
- * since `chat()` reads the same cached result.
+ * `claude --version`, chosen there for a test, NOT re-measured for this use
+ * (2.1.339 was the installed command when this was written). `--version`
+ * makes no model call, so it is ample. A refusal settles within this bound;
+ * the shared probe (version.ts) has only a 10-minute idle timeout. Too high:
+ * a refusal is delayed by up to this long when the command hangs. Too low:
+ * the error reports `unknown` and loses its main diagnostic. The shared probe
+ * is left running, since `chat()` reads the same cached result.
  *
- * A refusal settles within this bound. An abort of the turn during the wait
- * is not honoured: the process is already ended and the turn's abort
- * listener is already removed.
- * To re-derive: time `claude --version` on the installed command (2.1.339 at
- * the time of writing) and allow generous headroom over it. */
+ * An abort of the turn during the wait is not honoured: the process is
+ * already ended and the abort listener removed.
+ * To re-derive: time `claude --version` on the installed command and allow
+ * generous headroom over it. See docs/claude-cli-held-session.md#not-confirmed */
 export const TOOL_CHECK_VERSION_WAIT_MS = 10_000;
 
 function versionWithinBound(): Promise<string | undefined> {
@@ -724,7 +617,7 @@ function versionWithinBound(): Promise<string | undefined> {
 
 /** Parse and dispatch one stdout line from a held session's process.
  * For a session with tools, the `system`/`init` event's tool names are
- * checked first (see this file's SECURITY CORRECTION section): every `init`
+ * checked first (see HELD-SESSION TOOL CHECK in this file's header): every `init`
  * the command sends is checked, and an `assistant` or `result` event before
  * any matching `init` is refused too (as is a tool call, by
  * `gateOnInitCheck`). A later turn with no fresh `init` is
@@ -985,68 +878,17 @@ export async function getOrCreateSession(
 }
 
 /** How long a single turn waits for a terminal `result` event before
- * the held process is killed and the turn refuses. A wire shape this
- * repository has not independently confirmed must fail loudly, not
- * hang — see this section's CONFIRMED bullets below for what real
- * operator-run invocations have actually shown.
+ * the held process is killed and the turn refuses. A wire shape not
+ * confirmed must fail loudly, not hang.
  *
- * ══════════════════════════════════════════════════════════════════
- * WIRE-SHAPE VERIFICATION HISTORY — three real operator-run probes.
- * ══════════════════════════════════════════════════════════════════
+ * WIRE-SHAPE VERIFICATION HISTORY — what the code relies on: one process
+ * serves many turns; the terminal `result` matches
+ * {@link ClaudeCliStreamResultEnvelope}; `is_error` is read and `subtype`
+ * never is; stderr and the exit code are not trusted alone.
  *
- * A SECOND PROBE (the first to run to completion, though it failed on
- * expired OAuth rather than reaching a tool call) CONFIRMED two of this
- * file's most load-bearing assumptions, by direct observation rather
- * than documentation:
- *
- *   CONFIRMED: one process serves MULTIPLE turns. Two
- *   `{"type":"result",...}` lines appeared on the same stdout stream,
- *   sharing one `session_id`, distinguished only by `result_index: 0`
- *   then `result_index: 1` — a single `claude` invocation, one exit
- *   code for the whole run, no process exit between the two turns.
- *
- *   CONFIRMED: the terminal `result` line's shape matches
- *   {@link ClaudeCliStreamResultEnvelope} field-for-field — `type`,
- *   `result`, `is_error`, `subtype`, `stop_reason`, `usage`,
- *   `modelUsage` were all present, alongside several unmodeled fields
- *   that this file correctly ignores rather than choking on.
- *
- *   A SHARP EDGE THIS RUN SURFACED, ALREADY HANDLED CORRECTLY: the
- *   observed envelope had `"subtype":"success"` sitting ALONGSIDE
- *   `"is_error":true`. `subtype` describes how the request/response
- *   CYCLE ended, not whether the CONTENT is an error — this file's own
- *   error check (below, in `runSessionTurn`) already reads `is_error`,
- *   never `subtype`.
- *
- *   STILL GENUINELY OPEN from this run: the failure was authentication,
- *   arriving IN-BAND on stdout's own `result` field, with stderr EMPTY —
- *   a live illustration of why this file never trusts stderr or exit
- *   code alone. No model call ever reached the point of deciding
- *   whether to invoke a tool.
- *
- * A THIRD PROBE, authenticated and run to completion, with
- * `--disallowedTools "*"` and a turn that explicitly asked the model to
- * ACTUALLY INVOKE Bash and show the raw output — the test the first two
- * runs were missing. Three turns, one process, one `session_id`,
- * `result_index: 0, 1, 2` — the multi-turn claim holds a THIRD time.
- *
- *   CONFIRMED: `--disallowedTools "*"` genuinely removes every built-in
- *   tool. All three `init` events reported `"tools":[]` — the CLI's own
- *   authoritative observable. Corroborating: asked to run `pwd` via
- *   Bash and show the raw output, the model replied it had no tool
- *   available and explicitly declined to invent one. Zero `tool_use`
- *   content blocks appear anywhere in the transcript — the model never
- *   attempted a call, not merely reported failing one.
- *
- *   OBSERVED in those probes: `"mcp_servers":[]` on all three `init` lines,
- *   and the probe's own MCP server never wrote its startup line — the
- *   process was never spawned. The version those probes ran on is not
- *   known. The 2.1.339 trial of 16 Dec 2026 saw `--safe-mode` switch MCP
- *   servers off on that version; without it the bridge connected.
- *
- * GETTING A FLAG RIGHT ONCE IS NOT THE FIX — a session with tools checks
- * every `init` event the command sends (`handleStreamLine`; see this
- * file's SECURITY CORRECTION section), as index.ts's `chat()` does. */
+ * A session with tools checks every `init` event the command sends
+ * (`handleStreamLine`), as index.ts's `chat()` does. The probes behind
+ * this: docs/claude-cli-held-session.md#evidence */
 export const SESSION_TURN_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
 /** The `.code` on the error a turn rejects with when

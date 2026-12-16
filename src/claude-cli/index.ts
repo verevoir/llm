@@ -25,56 +25,13 @@
  * ══════════════════════════════════════════════════════════════════════
  * SECURITY CORRECTION (0.26.3) — READ THIS BEFORE TOUCHING THE FLAG LIST.
  * ══════════════════════════════════════════════════════════════════════
- * Every published version from 0.25.0 through 0.26.2 passed `--tools ""`
- * and this file's own header claimed that "disabl[ed] tool use
- * substrate-wide". That was never true. Confirmed directly against the
- * CLI (the operator ran it and relayed the answer, the same discipline
- * every other confirmed fact in this file rests on): `--tools` takes a
- * SPACE-SEPARATED ALLOWLIST of tool names; an empty string is read as
- * NOT SET, not as an empty allowlist, so the flag silently did nothing
- * and every call fell through to the CLI's own default built-in tool
- * set the entire time this adapter has been published. This is the
- * exact property the "no-bypass" architecture depends on — the reason a
- * model must go through the caller's own tool belt rather than reading
- * files directly — and the published package never had it.
- *
- * THE FIX: `--disallowedTools "*"`. Confirmed (not relayed) to remove a
- * tool from context ENTIRELY when named bare (as opposed to a scoped
- * rule like `Bash(rm *)`, which leaves the tool advertised and denies
- * only matching calls) — "absent", the same failure shape this codebase
- * uses everywhere else, not "refused". `EndConversation` is documented
- * as deliberately exempt from deny rules while any other tool remains;
- * expect to see it survive and do not read that as the fix failing.
- *
- * `--allowedTools` WAS CONSIDERED AND REJECTED FOR `chat()` — it is
- * CONFIRMED ADDITIVE on top of the CLI's own default safe-list ("these run
- * without prompting"), not a restriction, and removes nothing. Using it
- * expecting an allowlist would have been a second, identically-shaped
- * silent fail-open. `chat()` never passes it. A held session with tools
- * does, but only to spare the bridge's tools a prompt, never as a
- * restriction — see HELD-SESSION TOOL SAFETY below.
- *
- * GETTING A FLAG RIGHT ONCE IS NOT THE FIX — this is also why `chat()`
- * now speaks `stream-json` on BOTH stdin and stdout (see TOOL-SAFETY
- * VERIFICATION below) rather than trusting `--disallowedTools "*"` by
- * construction the way `--tools ""` was trusted. The CLI's own
- * `{"type":"system","subtype":"init",...}` event carries a `tools`
- * array — the only authoritative, checkable answer to what a run
- * actually has. A flag is an intention; the init event is the
- * observable. `chat()` asserts against it on every call, and refuses
- * rather than proceeding on a mismatch — the exact mechanism that would
- * have caught the `--tools ""` defect on day one instead of it shipping
- * silently for three minor versions.
- *
- * DELIBERATELY NOT TOUCHED HERE: whether `--safe-mode` actually
- * suppresses MCP-server loading is a SEPARATE, still-unconfirmed
- * question (see the ISOLATION paragraph below) — conflating that fix
- * with this one is exactly how the `--tools ""` defect nearly escaped a
- * second time layered under a different, harder-to-isolate change. This
- * adapter never passes `--mcp-config` at all (see ISOLATION), so the
- * question does not even arise for `chat()`'s own single-shot path. (On
- * 2.1.339 `--safe-mode` was seen to switch MCP servers off — see HELD-SESSION
- * TOOL SAFETY below — so held sessions with tools do not pass it.)
+ * `chat()` passes `--disallowedTools "*"`, never `--tools ""` (read as "not
+ * set") and never `--allowedTools` (additive, not a restriction), and checks
+ * the `init` event's `tools` on every call (see TOOL-SAFETY VERIFICATION
+ * below): a flag is an intention, the `init` event is the observable. Whether
+ * `--safe-mode` suppresses MCP-server loading is a separate, unconfirmed
+ * question that `chat()` does not depend on (see ISOLATION below).
+ * Evidence and history: docs/claude-cli-held-session.md
  *
  * TOOL-SAFETY VERIFICATION — THE MECHANISM. `chat()` builds its stdin as
  * ONE `{"type":"user","message":{"role":"user","content":"..."}}` line
@@ -231,8 +188,8 @@
  * independently re-confirmed `--safe-mode`'s own documented MCP/
  * CLAUDE.md suppression by direct observation, so it is not relied on
  * alone, and whether it actually holds remains a SEPARATE, open
- * question this change does not touch (see the SECURITY CORRECTION
- * paragraph above).
+ * question this change does not touch (evidence and history:
+ * docs/claude-cli-held-session.md).
  *
  * ═════════════════════════════════════════════════════════════
  * SESSION-HOLDING TRANSPORT (wave 3) — chatWithToolLoop, chatWithTools,
@@ -242,10 +199,10 @@
  * path — spawn once, one exchange, exit. `session.ts` (spawn-once,
  * held-across-turns) and `mcp-bridge.ts` (the embedded, authenticated
  * MCP tool bridge a tool-bearing session spawns as its own subprocess)
- * are what this section wires into a public surface. See those two
- * files' own headers for the full mechanism and its confirmed-vs-relayed
- * verification history; this paragraph covers only what wiring them here
- * adds.
+ * are what this section wires into a public surface. The mechanism is in
+ * those two files' headers; the evidence and history are in
+ * docs/claude-cli-held-session.md. This paragraph covers only what wiring
+ * them here adds.
  *
  * THE HANDLE IS THE CALLER'S TO HOLD. This package has no concept of a
  * conversation, so a session's lifetime cannot be keyed on one without
@@ -304,25 +261,13 @@
  *
  * HELD-SESSION TOOL SAFETY. A held session with tools is given exactly the
  * caller's tools and every `init` event the command sends is CHECKED, the
- * first turn needing one before the model's first message. The
- * flags (`--tools ""`, `--allowedTools` naming the bridge's tools,
- * `--setting-sources project`, `--strict-mcp-config`, no `--safe-mode`, and
- * a working directory that is the system prompt file's own 0700 directory)
- * are the means; session.ts gives the reason for each. The check is the
- * guarantee: the names in `init`'s `tools` must be exactly the declared
- * `mcp__llm-tools__<tool>` names, else the turn fails closed with
- * `CLAUDE_CLI_SESSION_TOOLS_MISMATCH` (`cliVersion`, `unexpectedTools`,
- * `missingTools`, `reason`), which is not retryable, and the process is
- * ended. An `assistant` or `result` event before any `init` fails it the same
- * way, with a `reason` for each cause. A session with no tools is not checked
+ * first turn needing one before the model's first message: the names in
+ * `init`'s `tools` must be exactly the declared `mcp__llm-tools__<tool>`
+ * names, else the turn fails closed with `CLAUDE_CLI_SESSION_TOOLS_MISMATCH`
+ * (`cliVersion`, `unexpectedTools`, `missingTools`, `reason`), which is not
+ * retryable, and the process is ended. A session with no tools is not checked
  * and has the single-shot flags.
- * WHAT A FLAG OF THE COMMAND DOES HAS CHANGED BETWEEN ITS VERSIONS MORE THAN
- * ONCE (`--tools ""` read as "not set", the 0.26.3 correction above; on
- * 2.1.339 `--disallowedTools "*"` and `--safe-mode` remove the bridge's
- * tools), which is why the check, not the flag, is what is trusted. The
- * evidence, what is still unconfirmed about the machine's own settings, and
- * the managed-policy exception are in session.ts's SECURITY CORRECTION
- * section and the README.
+ * Evidence and history: docs/claude-cli-held-session.md
  *
  * PERMISSION DENIALS are surfaced as DATA on
  * `ClaudeCliChatWithToolLoopResult.permissionDenials`, never thrown —
@@ -422,11 +367,10 @@ export {
 // Tests of this module clear the version cache through its public entry.
 export { resetClaudeCliVersionCacheForTests };
 
-/** Flags applied to every invocation. See the file header's SECURITY
- * CORRECTION and TOOL-SAFETY VERIFICATION paragraphs for why this is
- * `--disallowedTools "*"` plus the stream-json input/output pair, not
- * `--tools ""` plus `--output-format json` as before 0.26.3 — and why
- * `--bare` / `--json-schema` / `--allowedTools` are not used instead.
+/** Flags applied to every invocation: `--disallowedTools "*"` plus the
+ * stream-json input/output pair. Why these and not `--tools ""`, `--bare`,
+ * `--json-schema` or `--allowedTools`:
+ * docs/claude-cli-held-session.md#single-call-flags.
  * `--model` is appended only when `model` is supplied — see the file
  * header's MODEL PINNING paragraph; omitting it leaves the CLI's own
  * default model selection untouched. The system prompt is passed as a path —
@@ -446,8 +390,9 @@ function buildArgs(systemPromptPath: string, model: string | undefined): string[
     // --verbose" (exit 1) before producing any stream-json line at all.
     '--verbose',
     // CONFIRMED to remove every built-in tool from context entirely when
-    // named bare, unlike --tools "" — see the file header's SECURITY
-    // CORRECTION paragraph. This adapter never passes --mcp-config, so
+    // named bare, unlike --tools "" — see
+    // docs/claude-cli-held-session.md#single-call-flags. This adapter
+    // never passes --mcp-config, so
     // there is no MCP tool for --disallowedTools's own documented
     // MCP-filtering quirk to matter for on this path.
     '--disallowedTools',
