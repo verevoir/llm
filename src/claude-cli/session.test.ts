@@ -120,8 +120,8 @@ const initLine = (names: string[]) => ({
   mcp_servers: [],
 });
 
-/** Yield to the event loop until `cond` holds — the adapter's own async
- * set-up (prompt file, bridge) has no event a test can await. The 1000
+/** Yield to the event loop until `cond` holds — for a condition with no
+ * signal to await (a turn's write has one: the stand-in's `firstWrite`). The 1000
  * iterations bound the polling so a condition that never holds fails
  * loudly rather than hanging: too low and a slow but correct set-up fails,
  * too high and a hang takes longer to report. Chosen by judgement, as
@@ -807,7 +807,27 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
   });
 
   describe('tool-arming — the real embedded bridge, driven end-to-end', () => {
-    afterEach(() => {
+    // Every turn `armedTurn` started, so the teardown can settle it.
+    const startedTurns: {
+      session: ReturnType<typeof createSession>;
+      turn: Promise<unknown>;
+      firstWrite: Promise<void>;
+    }[] = [];
+
+    /** Resolves when the turn settles either way; handles its rejection. */
+    const settled = (turn: Promise<unknown>) =>
+      turn.then(
+        () => undefined,
+        () => undefined
+      );
+
+    afterEach(async () => {
+      for (const { session, turn, firstWrite } of startedTurns) {
+        await Promise.race([firstWrite, settled(turn)]);
+        await closeSession(session);
+        await settled(turn);
+      }
+      startedTurns.length = 0;
       vi.mocked(createToolBridge).mockReset();
     });
 
@@ -845,7 +865,18 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         },
         maxToolCalls: 5,
       });
-      await until(() => fake.written.length === 1);
+      startedTurns.push({ session, turn, firstWrite: fake.firstWrite });
+      await Promise.race([
+        fake.firstWrite,
+        turn.then(
+          () => {
+            throw new Error('test setup: the turn settled before writing its message');
+          },
+          (err: unknown) => {
+            throw err;
+          }
+        ),
+      ]);
 
       const [, args] = mockSpawn.mock.calls[0] as [string, string[]];
       const { port, token } = await bridgeConnectionInfo({

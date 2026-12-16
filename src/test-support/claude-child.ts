@@ -54,16 +54,22 @@ export type FakeClaudeChild = EventEmitter & {
  * EventEmitters, as the adapter reads them; `stdin.write` records each write
  * in `written`; `stdin.end` and `stdin.on` do nothing; `kill` is a spy. The
  * test emits the output and the `close` itself, or through `emitLine` (one
- * stream-json line) and `emitRaw` (stdout text as given).
+ * stream-json line) and `emitRaw` (stdout text as given). `firstWrite`
+ * resolves on the first `stdin.write`.
  */
 export function fakeClaudeChild() {
   const written: string[] = [];
+  let resolveFirstWrite!: () => void;
+  const firstWrite = new Promise<void>((resolve) => {
+    resolveFirstWrite = resolve;
+  });
   const child = Object.assign(new EventEmitter(), {
     stdout: new EventEmitter(),
     stderr: new EventEmitter(),
     stdin: {
       write: (s: string) => {
         written.push(s);
+        resolveFirstWrite();
       },
       end: () => {},
       on: () => {},
@@ -73,6 +79,7 @@ export function fakeClaudeChild() {
   return {
     child,
     written,
+    firstWrite,
     emitLine: (obj: unknown) => child.stdout.emit('data', Buffer.from(JSON.stringify(obj) + '\n')),
     emitRaw: (text: string) => child.stdout.emit('data', Buffer.from(text)),
   };
