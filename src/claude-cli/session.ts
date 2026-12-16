@@ -236,7 +236,20 @@ interface HeldSession {
   /** The `mcp__<server>__<tool>` names the command must list in `init`;
    * empty for a session with no tools, which is never checked. */
   expectedTools: string[];
-  /** Whether an `init` event listing exactly `expectedTools` has been seen.
+  /** The one place that says whether a tool call may run: open only while the
+   * last check passed and the session has not been refused. `handleStreamLine`
+   * sets it when an `init` lists exactly `expectedTools`; `failToolCheck`
+   * clears it, first, for every reason, so a later mismatching `init` closes it
+   * too. It does not open again after a refusal: `closed` is set at the same
+   * time and `handleStreamLine` skips the check once it is set.
+   * `failToolCheck` is the only writer of `refusal`. The readers are the gate
+   * (`gateOnInitCheck`) and `handleStreamLine`'s early `assistant`/`result`
+   * check (`no-init`, `failed-before-init`). After a refusal the gate finds it
+   * clear and refuses, the early check is skipped because `closed` is set, and
+   * no `init` can set it again.
+   * Every close, refused or not, disarms the bridge at once, so no new call
+   * reaches the gate afterwards; only an executor already started completes
+   * (`mcp-bridge.test.ts`: a call in flight across `close()`).
    * Always `false` for a session with no tools, which has nothing to check. */
   initChecked: boolean;
   /** Set once the session has been refused; a turn that finds it rejects with it. */
@@ -616,6 +629,7 @@ function failToolCheck(
   listed: string[] | null,
   reason: ToolsMismatchReason
 ): void {
+  session.initChecked = false;
   const pending = session.pending;
   session.pending = null;
   pending?.teardown();
@@ -646,8 +660,9 @@ function failToolCheck(
 const TOOL_CALL_BEFORE_INIT_REFUSAL =
   "claude-cli: tool call refused: this session's tools have not been checked";
 
-/** Wrap the caller's executor so it runs only after the session's `init` has
- * been checked. A call before that is refused, not held: the command sends
+/** Wrap the caller's executor so it runs only while the session's last `init`
+ * check passed and the session has not been refused. A call before the first
+ * check is refused, not held: the command sends
  * `init` before anything else, so a call ahead of it is a session that is not
  * what it should be. The turn fails as `no-init` (the same remedy as an early
  * `assistant`/`result` event, so the error does not say which tripped it), the
@@ -656,7 +671,15 @@ const TOOL_CALL_BEFORE_INIT_REFUSAL =
  * Threats considered: a call racing ahead of `init`; repeated early calls,
  * which refuse the session once (`failToolCheck` sets `refusal` and disarms the
  * bridge synchronously, so a later call is answered by the disarmed bridge);
- * and what the model learns, which is only {@link TOOL_CALL_BEFORE_INIT_REFUSAL}. */
+ * a later `init` that does not match, and a refusal for any other reason
+ * (`init-unreadable`, `no-init`, `failed-before-init`): each clears
+ * `initChecked` in `failToolCheck`, so the call is refused like a call before
+ * `init`, and `failToolCheck` is not called again because `refusal` is set.
+ * When the gate opens and shuts is described on `HeldSession.initChecked`.
+ * There are two layers: `killHeld` disarms the bridge synchronously, and the
+ * gate refuses on its own, so a call that reaches it before the close has taken
+ * effect still does not run. What the model learns is only
+ * {@link TOOL_CALL_BEFORE_INIT_REFUSAL}. */
 function gateOnInitCheck(session: HeldSession, executor: ToolExecutor): ToolExecutor {
   return (toolUse) => {
     if (session.initChecked) return executor(toolUse);

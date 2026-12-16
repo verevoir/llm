@@ -807,6 +807,10 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
   });
 
   describe('tool-arming — the real embedded bridge, driven end-to-end', () => {
+    afterEach(() => {
+      vi.mocked(createToolBridge).mockReset();
+    });
+
     const REFUSAL = {
       isError: true,
       content: [
@@ -871,6 +875,107 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       const turnResult = await armedState.turn;
       return { ...armedState, callResp, turnResult };
     }
+
+    /** Hands the next spawned session the real bridge with only `close` held, so
+     * a call can reach the gate before the session's refusal has closed the
+     * bridge, as in the review finding. The gate is not exported, so this is the
+     * only way to reach it through the public path. A disarmed bridge answers
+     * with different text ("no tool call is expected right now"), so the
+     * `REFUSAL` text in the tests below can only come from the gate.
+     * Returns the release of the real close. */
+    function holdBridgeClose(): () => Promise<void> {
+      let realClose: (() => Promise<void>) | undefined;
+      vi.mocked(createToolBridge).mockImplementationOnce(async (...args) => {
+        const actual = await vi.importActual<typeof import('./mcp-bridge.js')>('./mcp-bridge.js');
+        const bridge = await actual.createToolBridge(...args);
+        realClose = () => bridge.close();
+        return { ...bridge, close: async () => {} };
+      });
+      return async () => {
+        await realClose?.();
+      };
+    }
+
+    /** A matching `init`, then the given later `init` lines, then one tool call,
+     * with the bridge's close held; waits for the turn's rejection. */
+    async function callAfterRefusingInits(...laterInits: Record<string, unknown>[]) {
+      const release = holdBridgeClose();
+      const armedState = await armedTurn();
+      try {
+        armedState.emitLine(initLine([ECHO_NAME]));
+        queueClaudeOutput('2.1.339 (Claude Code)\n');
+        const rejection = rejectionOf(armedState.turn);
+        for (const line of laterInits) armedState.emitLine(line);
+        const callResp = await armedState.call('call-1');
+        await rejection;
+        return { ...armedState, callResp };
+      } finally {
+        await release();
+      }
+    }
+
+    /** A matching `init`, then one tool call, with the bridge's close held; the
+     * turn then ends with a result. */
+    async function callAfterMatchingInitWithCloseHeld() {
+      const release = holdBridgeClose();
+      const armedState = await armedTurn();
+      try {
+        armedState.emitLine(initLine([ECHO_NAME]));
+        const callResp = await armedState.call('call-1');
+        armedState.emitLine({ type: 'result', result: 'done' });
+        await armedState.turn;
+        return { ...armedState, callResp };
+      } finally {
+        await release();
+      }
+    }
+
+    it('a tool call after a matching init and then an init listing Bash is refused and never reaches the executor', async () => {
+      const { callResp, seenByExecutor } = await callAfterRefusingInits(
+        initLine([ECHO_NAME, 'Bash'])
+      );
+      expect({ result: callResp.result, executed: seenByExecutor }).toEqual({
+        result: REFUSAL,
+        executed: [],
+      });
+    });
+
+    it('a tool call after a matching init and then an unreadable init is refused and never reaches the executor', async () => {
+      const { callResp, seenByExecutor } = await callAfterRefusingInits({
+        ...initLine([]),
+        tools: 'Bash',
+      });
+      expect({ result: callResp.result, executed: seenByExecutor }).toEqual({
+        result: REFUSAL,
+        executed: [],
+      });
+    });
+
+    it('a tool call after a refusing init and then a matching init is refused and never reaches the executor', async () => {
+      const { callResp, seenByExecutor } = await callAfterRefusingInits(
+        initLine([ECHO_NAME, 'Bash']),
+        initLine([ECHO_NAME])
+      );
+      expect({ result: callResp.result, executed: seenByExecutor }).toEqual({
+        result: REFUSAL,
+        executed: [],
+      });
+    });
+
+    it('a tool call refused at the gate after a later init listing Bash makes no second refusal, so logs nothing', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await callAfterRefusingInits(initLine([ECHO_NAME, 'Bash']));
+        expect(warn.mock.calls).toEqual([]);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("a tool call after a matching init reaches the executor while the bridge's close is held", async () => {
+      const { callResp } = await callAfterMatchingInitWithCloseHeld();
+      expect(callResp.result).toEqual(ECHOED);
+    });
 
     it('a tool call before any init is answered isError with the fixed refusal text', async () => {
       const { callResp, rejection } = await callBeforeInit();

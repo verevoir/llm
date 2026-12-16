@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **A refused held session with tools now refuses every tool call, as a call before `init` is refused.** A session whose first `init` matched used to keep its tool gate open after a later refusal (a later `init` that did not match, or whose tools could not be read), so a call that reached the gate before the bridge closed could still run the caller's executor. `failToolCheck` now closes the gate first, for every reason, and it does not open again on that session. The call is answered `isError` with the same fixed text, and the executor is not invoked. Any close of a session disarms the bridge at once, so no new call reaches the gate afterwards; only an executor already started completes, as in 0.55.0. No new error code, text or flag. The tests are in `src/claude-cli/session.test.ts`.
+
 ## [0.55.0] — 2026-12-16
 
 **A held session through `@verevoir/llm/claude-cli` with tools now gives the model exactly the caller's tools, and fails closed with `CLAUDE_CLI_SESSION_TOOLS_MISMATCH` when it was not seen to.** On `claude` 2.1.339 a session with tools gave the model no tool at all, and nothing said so: the flags it relied on (`--disallowedTools "*"`, which the notes in `src/claude-cli/session.ts` had said an upstream fix would break, and `--safe-mode`) now remove the bridge's tools and switch MCP servers off. Found on 16 Dec 2026 by a trial of 2.1.339 that read the command's `init` event under four flag sets (three recorded in the story: the library's flags, those without `--safe-mode`, and the set now spawned).
