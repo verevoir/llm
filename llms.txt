@@ -281,13 +281,15 @@ coerced. Then, with no usable status, a string `type` — `overloaded_error`,
 Anthropic SDK gives an error arriving mid-stream). Then the class name —
 `APIConnectionTimeoutError` (`timeout`), `APIConnectionError` (`unavailable`).
 Otherwise `other`. Message text is never read. `claude-cli` errors classify
-only as `timeout` (its idle and turn timeouts) or `other` (it reports every
-other failure as free text). An aborted `abortSignal`'s `reason` and the
+only as `timeout` (its idle and turn timeouts) or `other` (its other failures
+are free text, except the held-session tool-set mismatch, which is `other` but
+carries `code === 'CLAUDE_CLI_SESSION_TOOLS_MISMATCH'` and the fields described
+below). An aborted `abortSignal`'s `reason` and the
 library's own argument / configuration checks (no turns, no tools, a missing
 API key, `UnsupportedContentBlockError`) are `other`; there is no `aborted`
 kind.
 
-Thrown errors are unchanged apart from two additions. `EmptyResponseError`
+Thrown errors are unchanged apart from these additions. `EmptyResponseError`
 (core export, `extends Error`) is what every adapter's `chat()` throws when
 the reply has no text, where it threw a plain `Error`: its `message` is
 unchanged (`<provider>.chat: response had no text content (…)`) and its `name`
@@ -295,7 +297,14 @@ is still `Error`. It carries the reply's `stopReason` and `stopKind`; built
 with only a message (`new EmptyResponseError(message)`), they are `''` and
 `'other'`. The `claude-cli` held-session turn timeout now carries
 `.code === 'CLAUDE_CLI_SESSION_TURN_TIMEOUT'`
-(`CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE` on `@verevoir/llm/claude-cli`).
+(`CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE` on `@verevoir/llm/claude-cli`). A held
+session with tools whose `init` event was not seen to list exactly the declared
+tools rejects with `.code === 'CLAUDE_CLI_SESSION_TOOLS_MISMATCH'`
+(`CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE`, type
+`ClaudeCliSessionToolsMismatchError`), classified `other`, not retryable. It
+carries `cliVersion` (`string | undefined`), `unexpectedTools`, `missingTools`
+and `reason`: `'tools-mismatch'`, `'init-unreadable'`, `'failed-before-init'`
+or `'no-init'`.
 
 Retries on the adapters that send through the Anthropic SDK (`/anthropic`,
 `/vertex`) or the `openai` SDK (`/openai`, `/deepseek`, `/samba`, `/mistral`,

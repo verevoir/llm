@@ -1,14 +1,13 @@
 /**
  * @verevoir/llm/claude-cli — the embedded MCP tool bridge.
  *
- * `--disallowedTools "*"` (kept, per this adapter's own constraint — see
- * index.ts's file header) removes every BUILT-IN Claude Code tool from
- * context entirely. It says nothing about a tool exposed through an
- * explicit `--mcp-config` entry — those are a different mechanism, and
- * `--strict-mcp-config` (also always passed alongside it) is what
- * already limits the *set* of MCP servers a call can reach to exactly
- * the one named here, never anything from the caller's own
- * machine-wide or project configuration.
+ * A held session with tools is spawned with `--tools ""` (no built-in tool)
+ * and `--strict-mcp-config`, which limits the *set* of MCP servers a call can
+ * reach to exactly the one named here, never anything from the caller's own
+ * machine-wide or project configuration. What a flag of the command does has
+ * changed between its versions, so session.ts CHECKS every `init` event the
+ * command sends rather than trusting the flags — see its SECURITY
+ * CORRECTION paragraph for the flags and the evidence.
  *
  * This module generates, per held session, a tiny stdio MCP SERVER — a
  * throwaway Node script written to a temp file — that `claude` itself
@@ -42,20 +41,8 @@
  * (talking to `claude`) has to match a spec neither side of this
  * repository controls.
  *
- * CONFIRMED, NOT RELAYED — THE BUILT-IN-TOOL HALF: `--disallowedTools
- * "*"` genuinely removes every built-in tool from a session using this
- * bridge, confirmed by three real, operator-run invocations — see
- * `session.ts`'s own file header for the full account, including a run
- * where the model was explicitly asked to invoke Bash and could not.
- *
- * STILL OPEN — THE MCP HALF: whether an MCP-declared tool exposed by
- * this bridge stays callable once `--disallowedTools "*"`/`--mcp-config`
- * are both in play has NOT been observed on a real invocation that got
- * far enough to test it — every probe run so far shows `mcp_servers`
- * empty before a connection is even attempted, with `--safe-mode` the
- * leading, unconfirmed hypothesis for why. See `session.ts`'s own file
- * header for the full probe history and the isolating probe this points
- * to next.
+ * The flags, the 2.1.339 evidence for them and the check of the command's
+ * `init` event are in `session.ts`'s SECURITY CORRECTION section.
  *
  * WHAT DEPENDS ON THIS MODULE, AND WHAT DOES NOT — read this before
  * assuming a broader change: this module's only imports are Node
@@ -121,6 +108,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { collapseContentToText } from '../index.js';
 import type { ToolDef, ToolExecutor, ToolUse } from '../index.js';
+
+/** The key of the bridge in the `--mcp-config` this module writes. The command
+ * lists the bridge's tools as `mcp__<this name>__<tool>`, and session.ts builds
+ * the names it expects from the same constant, so the config key and the
+ * expectation cannot drift apart. */
+export const BRIDGE_SERVER_NAME = 'llm-tools';
 
 /** One recorded tool result — matches {@link ChatWithToolLoopResult.toolResults}'s
  * per-entry shape so `session.ts` can hand these straight through. */
@@ -388,7 +381,7 @@ export async function createToolBridge(tools: ToolDef[]): Promise<ToolBridge> {
     mcpConfigPath,
     JSON.stringify({
       mcpServers: {
-        'llm-tools': {
+        [BRIDGE_SERVER_NAME]: {
           command: process.execPath,
           args: [scriptPath],
           // See this file's header AUTHENTICATION paragraph — the channel

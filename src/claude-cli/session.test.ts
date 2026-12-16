@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:child_process', () => import('../test-support/claude-child.js'));
@@ -22,12 +22,18 @@ vi.mock('./mcp-bridge.js', async (importOriginal) => {
 import {
   spawn as mockSpawn,
   fakeClaudeChild as fakeChild,
+  queueClaudeOutput,
   queueRunningChild,
   useScratchTmpdir,
   type FakeClaudeChild,
 } from '../test-support/claude-child.js';
 import { createToolBridge } from './mcp-bridge.js';
+import { resetClaudeCliVersionCacheForTests } from './version.js';
+// Registers the real `claude --version` probe the held-session check reads.
+import './index.js';
 import {
+  CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+  TOOL_CHECK_VERSION_WAIT_MS,
   CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE,
   closeSession,
   createSession,
@@ -103,12 +109,24 @@ const ECHO_TOOL: ToolDef = {
 
 const NO_TOOLS = { tools: [], systemPrompt: 'sys', model: undefined };
 
+/** The name the command lists the echo tool under: `mcp__<server>__<tool>`. */
+const ECHO_NAME = 'mcp__llm-tools__echo';
+
+/** The command's first event, listing the tools the session was given. */
+const initLine = (names: string[]) => ({
+  type: 'system',
+  subtype: 'init',
+  tools: names,
+  mcp_servers: [],
+});
+
 useScratchTmpdir();
 
 describe('claude-cli session lifecycle (wave 2a)', () => {
   beforeEach(() => {
     mockSpawn.mockReset();
     resetClaudeCliSessionsForTests();
+    resetClaudeCliVersionCacheForTests();
   });
 
   afterEach(() => {
@@ -188,6 +206,15 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       '--no-session-persistence',
       '--safe-mode',
     ]);
+  });
+
+  it('spawns a session with no tools in the platform temp directory', async () => {
+    const { child } = fakeChild();
+    mockSpawn.mockImplementationOnce(() => child);
+
+    await getOrCreateSession(createSession(), NO_TOOLS);
+
+    expect((mockSpawn.mock.calls[0][2] as { cwd: string }).cwd).toBe(tmpdir());
   });
 
   describe('system prompt file', () => {
@@ -831,7 +858,9 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       expect(callResp.result?.isError).toBe(false);
       expect(callResp.result?.content[0].text).toBe('echoed: {"text":"hello"}');
 
-      // Now let the turn settle, as an ordinary stream-json result would.
+      // Now let the turn settle, as an ordinary stream-json result would,
+      // after the init event a session with tools must have been sent.
+      emitLine(initLine([ECHO_NAME]));
       emitLine({ type: 'result', result: 'done' });
       const turnResult = await turnPromise;
 
@@ -842,6 +871,454 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       expect(turnResult.toolResults).toEqual([
         { toolUseId: 'call-1', content: 'echoed: {"text":"hello"}', isError: false },
       ]);
+    });
+  });
+
+  describe('a held session with tools: init check', () => {
+    const VERSION = '2.1.339 (Claude Code)';
+    const RESULT = { type: 'result', result: 'ok' };
+
+    /** Yield to the event loop until `cond` holds — the adapter's own async
+     * set-up (prompt file, bridge) has no event a test can await. The 1000
+     * iterations bound the polling so a condition that never holds fails
+     * loudly rather than hanging: too low and a slow but correct set-up fails,
+     * too high and a hang takes longer to report. Chosen by judgement, as
+     * many times over what set-up takes as is cheap to wait. */
+    async function until(cond: () => boolean): Promise<void> {
+      for (let i = 0; i < 1000 && !cond(); i++) await new Promise((r) => setImmediate(r));
+      if (!cond()) throw new Error('test setup: the condition never held');
+    }
+
+    const startToolTurn = (session: ReturnType<typeof createSession>) =>
+      runSessionTurn({
+        session,
+        systemPrompt: 'sys',
+        message: 'hi',
+        tools: [ECHO_TOOL],
+        executor: async () => 'unused',
+        maxToolCalls: 1,
+      });
+
+    const rejectionOf = (turn: Promise<unknown>) =>
+      turn.then(
+        () => {
+          throw new Error('expected the turn to reject, and it resolved');
+        },
+        (err: unknown) => err as Error & Record<string, unknown>
+      );
+
+    /** A first turn with tools on a fresh session, spawned as a stand-in
+     * that, once the turn is written, emits `lines`. `probe` queues the
+     * stand-in for the `claude --version` run a mismatch then makes; queued
+     * after the session's own spawn, as that is the order they are made in. */
+    function driveToolTurn(lines: unknown[], probe: () => void = queueVersion) {
+      const fake = fakeChild();
+      mockSpawn.mockImplementationOnce(() => fake.child);
+      probe();
+      const session = createSession();
+      const turn = startToolTurn(session);
+      void until(() => fake.written.length === 1).then(() => lines.forEach(fake.emitLine));
+      return { ...fake, session, turn };
+    }
+
+    /** What `claude --version` answers the probe a mismatch makes. */
+    const queueVersion = () => queueClaudeOutput(VERSION + '\n');
+    const queueVersionFailure = () =>
+      mockSpawn.mockImplementationOnce(() => {
+        const { child } = fakeChild();
+        queueMicrotask(() => child.emit('close', 1, null));
+        return child;
+      });
+
+    it('spawns a session with tools with the decided flags', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+      await turn;
+
+      expect(mockSpawn.mock.calls[0][1]).toEqual([
+        '-p',
+        '--system-prompt-file',
+        expect.any(String),
+        '--input-format',
+        'stream-json',
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--tools',
+        '',
+        '--allowedTools',
+        ECHO_NAME,
+        '--setting-sources',
+        'project',
+        '--strict-mcp-config',
+        '--mcp-config',
+        expect.any(String),
+        '--no-session-persistence',
+      ]);
+    });
+
+    it("spawns a session with tools in its system prompt file's directory", async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+      await turn;
+
+      const [, args, options] = mockSpawn.mock.calls[0] as [string, string[], { cwd: string }];
+      expect(options.cwd).toBe(dirname(args[args.indexOf('--system-prompt-file') + 1]));
+    });
+
+    it('an init listing exactly the declared tools lets the turn run', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+
+      await expect(turn).resolves.toMatchObject({ text: 'ok' });
+    });
+
+    it('an init listing a tool beyond the declared ones fails the turn and names it', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'tools-mismatch',
+        unexpectedTools: ['Bash'],
+        missingTools: [],
+      });
+    });
+
+    it('an init missing a declared tool fails the turn and names it in its mcp__ form', async () => {
+      const { turn } = driveToolTurn([initLine([]), RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'tools-mismatch',
+        unexpectedTools: [],
+        missingTools: [ECHO_NAME],
+      });
+    });
+
+    it("a later turn's init listing a tool beyond the declared ones fails that turn", async () => {
+      const first = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+      await first.turn;
+      const second = startToolTurn(first.session);
+      void until(() => first.written.length === 2).then(() => {
+        first.emitLine(initLine([ECHO_NAME, 'Bash']));
+        first.emitLine(RESULT);
+      });
+
+      expect(await rejectionOf(second)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        unexpectedTools: ['Bash'],
+      });
+    });
+
+    it('a result before any init fails the turn as no-init', async () => {
+      const { turn } = driveToolTurn([RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'no-init',
+        missingTools: [ECHO_NAME],
+      });
+    });
+
+    it('an assistant event before any init fails the turn as no-init', async () => {
+      const { turn } = driveToolTurn([{ type: 'assistant' }, RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'no-init',
+      });
+    });
+
+    it('an init whose tools is not a list of names fails the turn as init-unreadable', async () => {
+      const { turn } = driveToolTurn([{ ...initLine([]), tools: 'Bash' }, RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'init-unreadable',
+      });
+    });
+
+    it('an unreadable init says its tools list could not be read, not that no init came', async () => {
+      const { turn } = driveToolTurn([{ ...initLine([]), tools: 'Bash' }, RESULT]);
+
+      expect((await rejectionOf(turn)).message).toMatch(
+        /init event whose tools list could not be read/
+      );
+    });
+
+    it('a failed result before any init fails the turn as failed-before-init', async () => {
+      const { turn } = driveToolTurn([{ type: 'result', is_error: true, result: 'Not logged in' }]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'failed-before-init',
+      });
+    });
+
+    it('a failed-before-init message names a login failure as the cause and none of the command text', async () => {
+      const { turn } = driveToolTurn([{ type: 'result', is_error: true, result: 'Not logged in' }]);
+
+      const { message } = await rejectionOf(turn);
+      expect({
+        namesLogin: /start-up or login failure/.test(message),
+        repeatsCommandText: message.includes('Not logged in'),
+        offersVersionRemedy: message.includes('use a claude version'),
+      }).toEqual({ namesLogin: true, repeatsCommandText: false, offersVersionRemedy: false });
+    });
+
+    it('the version in the message is quoted, so a control character in it is escaped', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT], () =>
+        queueClaudeOutput('2.1.339\nINJECTED\n')
+      );
+
+      expect((await rejectionOf(turn)).message).toContain('claude "2.1.339\\nINJECTED"');
+    });
+
+    it('a mismatching init that arrives before the turn is written fails the turn with the typed error and logs nothing', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const fake = fakeChild();
+        let writtenWhenEmitted = -1;
+        mockSpawn.mockImplementationOnce(() => {
+          queueMicrotask(() => {
+            writtenWhenEmitted = fake.written.length;
+            fake.emitLine(initLine([ECHO_NAME, 'Bash']));
+          });
+          return fake.child;
+        });
+        queueVersion();
+
+        const err = await rejectionOf(startToolTurn(createSession()));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect({
+          code: err.code,
+          unexpected: err.unexpectedTools,
+          writtenWhenEmitted,
+          writtenAtEnd: fake.written,
+          warned: warn.mock.calls.length,
+        }).toEqual({
+          code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+          unexpected: ['Bash'],
+          writtenWhenEmitted: 0,
+          writtenAtEnd: [],
+          warned: 0,
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('an init listing a declared tool twice is accepted as listing exactly the declared tools', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, ECHO_NAME]), RESULT]);
+
+      await expect(turn).resolves.toMatchObject({ text: 'ok' });
+    });
+
+    it('a later turn with no fresh init runs on a session whose first init matched', async () => {
+      const first = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+      await first.turn;
+      const second = startToolTurn(first.session);
+      void until(() => first.written.length === 2).then(() => first.emitLine(RESULT));
+
+      await expect(second).resolves.toMatchObject({ text: 'ok' });
+    });
+
+    it('the mismatch message tells the reader what to do', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+      expect((await rejectionOf(turn)).message).toMatch(
+        /use a claude version the check passes on, or report/
+      );
+    });
+
+    it("the failed session's process is killed", async () => {
+      const { turn, child } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+      await rejectionOf(turn);
+
+      expect(child.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('the process of a session refused as no-init is killed', async () => {
+      const { turn, child } = driveToolTurn([RESULT]);
+      await rejectionOf(turn);
+
+      expect(child.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('the next call on the failed session spawns a new process', async () => {
+      const { turn, session } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+      await rejectionOf(turn);
+      const next = fakeChild();
+      mockSpawn.mockImplementationOnce(() => next.child);
+
+      const held = await getOrCreateSession(session, {
+        tools: [ECHO_TOOL],
+        systemPrompt: 'sys',
+        model: undefined,
+      });
+
+      expect(held.child).toBe(next.child);
+    });
+
+    it('a mismatching init with no turn pending kills the process', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const { child, emitLine } = fakeChild();
+        mockSpawn.mockImplementationOnce(() => child);
+        queueVersion();
+        await getOrCreateSession(createSession(), {
+          tools: [ECHO_TOOL],
+          systemPrompt: 'sys',
+          model: undefined,
+        });
+
+        emitLine(initLine([ECHO_NAME, 'Bash']));
+
+        expect(child.kill).toHaveBeenCalledTimes(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('a mismatching init with no turn pending is logged with the code and the reason but no tool name or version', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const { child, emitLine } = fakeChild();
+        mockSpawn.mockImplementationOnce(() => child);
+        queueVersion();
+        await getOrCreateSession(createSession(), {
+          tools: [ECHO_TOOL],
+          systemPrompt: 'sys',
+          model: undefined,
+        });
+
+        emitLine(initLine([ECHO_NAME, 'Bash']));
+
+        await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+        const logged = String(warn.mock.calls[0][0]);
+        expect({
+          startsWithCode: logged.startsWith(`${CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE}: `),
+          namesReason: logged.includes('(tools-mismatch)'),
+          leaks: [logged.includes('Bash'), logged.includes(ECHO_NAME), logged.includes(VERSION)],
+        }).toEqual({ startsWithCode: true, namesReason: true, leaks: [false, false, false] });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('a mismatching init followed by a result produces one refusal and no log', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+        const err = await rejectionOf(turn);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect({ reason: err.reason, warned: warn.mock.calls.length }).toEqual({
+          reason: 'tools-mismatch',
+          warned: 0,
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('a tool name with a newline is escaped in the message and raw in the field', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash\nINJECTED']), RESULT]);
+
+      const err = await rejectionOf(turn);
+
+      expect({
+        raw: err.unexpectedTools,
+        messageHasNewline: err.message.includes('\n'),
+        messageHasEscaped: err.message.includes('Bash\\nINJECTED'),
+      }).toEqual({ raw: ['Bash\nINJECTED'], messageHasNewline: false, messageHasEscaped: true });
+    });
+
+    it("the mismatch error carries the stand-in's version", async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({ cliVersion: VERSION });
+    });
+
+    it('the mismatch error says unknown when claude --version fails', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT], queueVersionFailure);
+
+      const err = await rejectionOf(turn);
+      expect({ cliVersion: err.cliVersion, message: err.message }).toEqual({
+        cliVersion: undefined,
+        message: expect.stringContaining('claude unknown '),
+      });
+    });
+
+    /** A mismatch whose `claude --version` never answers, with only the timer
+     * the error's wait for it is made of faked. Real timers and the probe's
+     * child are put back here, not left to the outer `afterEach`. */
+    async function withSilentVersionProbe(
+      body: (turn: Promise<unknown>, isSettled: () => boolean) => Promise<void>
+    ) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const probe = fakeChild();
+      try {
+        const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT], () =>
+          mockSpawn.mockImplementationOnce(() => probe.child)
+        );
+        let settled = false;
+        void turn.then(
+          () => (settled = true),
+          () => (settled = true)
+        );
+        await until(() => mockSpawn.mock.calls.length === 2);
+        await body(turn, () => settled);
+      } finally {
+        vi.useRealTimers();
+        probe.child.emit('close', 1, null);
+      }
+    }
+
+    it('a mismatch whose version has not arrived is still pending just before the bound', async () => {
+      await withSilentVersionProbe(async (_turn, isSettled) => {
+        vi.advanceTimersByTime(TOOL_CHECK_VERSION_WAIT_MS - 1);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(isSettled()).toBe(false);
+      });
+    });
+
+    it('a mismatch whose version never arrives is refused at the bound with the version undefined', async () => {
+      await withSilentVersionProbe(async (turn) => {
+        vi.advanceTimersByTime(TOOL_CHECK_VERSION_WAIT_MS);
+
+        expect((await rejectionOf(turn)).cliVersion).toBeUndefined();
+      });
+    });
+
+    it('the mismatch error is not retryable', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+      expect(classifyLlmError(await rejectionOf(turn))).toEqual({
+        kind: 'other',
+        retryable: false,
+      });
+    });
+
+    // A session with no tools has the single-shot flags: they are pinned by the
+    // `--strict-mcp-config`/`--safe-mode`/`--disallowedTools *` cases and the
+    // full-argv case near the top of this file, its cwd by the `tmpdir()` case.
+    it('a session with no tools runs its turn without being checked, whatever its init lists', async () => {
+      const { child, written, emitLine } = fakeChild();
+      mockSpawn.mockImplementationOnce(() => child);
+      const turn = runSessionTurn({
+        session: createSession(),
+        systemPrompt: 'sys',
+        message: 'hi',
+        tools: [],
+        maxToolCalls: 0,
+      });
+      void until(() => written.length === 1).then(() => {
+        emitLine(initLine(['Bash']));
+        emitLine(RESULT);
+      });
+
+      await expect(turn).resolves.toMatchObject({ text: 'ok' });
     });
   });
 
