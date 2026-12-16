@@ -17,6 +17,8 @@ vi.mock('./session.js', () => ({
   closeSession: (...args: unknown[]) => mockCloseSession(...args),
   runSessionTurn: (...args: unknown[]) => mockRunSessionTurn(...args),
   resetClaudeCliSessionsForTests: vi.fn(),
+  CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE: 'CLAUDE_CLI_SESSION_TOOLS_MISMATCH',
+  CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE: 'CLAUDE_CLI_SESSION_TURN_TIMEOUT',
   SESSION_IDLE_TIMEOUT_MS: 5 * 60 * 1000,
   SESSION_MAX_HELD: 4,
   SESSION_TURN_TIMEOUT_MS: 10 * 60 * 1000,
@@ -286,6 +288,27 @@ describe('chatWithToolLoop', () => {
     ).rejects.toThrow('boom');
 
     expect(mockCloseSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands the caller the very error a tools-mismatch turn rejected with, fields intact', async () => {
+    queueVersionSpawn();
+    const mismatch = Object.assign(new Error('refused'), {
+      code: 'CLAUDE_CLI_SESSION_TOOLS_MISMATCH',
+      cliVersion: '2.1.339 (Claude Code)',
+      unexpectedTools: ['Bash'],
+      missingTools: [],
+      reason: 'tools-mismatch',
+    });
+    mockRunSessionTurn.mockRejectedValueOnce(mismatch);
+
+    const caught = await chatWithToolLoop({
+      systemPrompt: 'sys',
+      turns: [{ role: 'user', content: 'q' }],
+      tools: [ECHO_TOOL],
+      executor: async () => 'x',
+    }).catch((err: unknown) => err);
+
+    expect(caught).toBe(mismatch);
   });
 
   it('reuses a supplied session and does NOT close it', async () => {

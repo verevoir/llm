@@ -25,52 +25,13 @@
  * ══════════════════════════════════════════════════════════════════════
  * SECURITY CORRECTION (0.26.3) — READ THIS BEFORE TOUCHING THE FLAG LIST.
  * ══════════════════════════════════════════════════════════════════════
- * Every published version from 0.25.0 through 0.26.2 passed `--tools ""`
- * and this file's own header claimed that "disabl[ed] tool use
- * substrate-wide". That was never true. Confirmed directly against the
- * CLI (the operator ran it and relayed the answer, the same discipline
- * every other confirmed fact in this file rests on): `--tools` takes a
- * SPACE-SEPARATED ALLOWLIST of tool names; an empty string is read as
- * NOT SET, not as an empty allowlist, so the flag silently did nothing
- * and every call fell through to the CLI's own default built-in tool
- * set the entire time this adapter has been published. This is the
- * exact property the "no-bypass" architecture depends on — the reason a
- * model must go through the caller's own tool belt rather than reading
- * files directly — and the published package never had it.
- *
- * THE FIX: `--disallowedTools "*"`. Confirmed (not relayed) to remove a
- * tool from context ENTIRELY when named bare (as opposed to a scoped
- * rule like `Bash(rm *)`, which leaves the tool advertised and denies
- * only matching calls) — "absent", the same failure shape this codebase
- * uses everywhere else, not "refused". `EndConversation` is documented
- * as deliberately exempt from deny rules while any other tool remains;
- * expect to see it survive and do not read that as the fix failing.
- *
- * `--allowedTools` WAS CONSIDERED AND REJECTED — it is CONFIRMED
- * ADDITIVE on top of the CLI's own default safe-list ("these run
- * without prompting"), not a restriction, and removes nothing. Using it
- * expecting an allowlist would have been a second, identically-shaped
- * silent fail-open. Grepped: not used anywhere in this codebase.
- *
- * GETTING A FLAG RIGHT ONCE IS NOT THE FIX — this is also why `chat()`
- * now speaks `stream-json` on BOTH stdin and stdout (see TOOL-SAFETY
- * VERIFICATION below) rather than trusting `--disallowedTools "*"` by
- * construction the way `--tools ""` was trusted. The CLI's own
- * `{"type":"system","subtype":"init",...}` event carries a `tools`
- * array — the only authoritative, checkable answer to what a run
- * actually has. A flag is an intention; the init event is the
- * observable. `chat()` asserts against it on every call, and refuses
- * rather than proceeding on a mismatch — the exact mechanism that would
- * have caught the `--tools ""` defect on day one instead of it shipping
- * silently for three minor versions.
- *
- * DELIBERATELY NOT TOUCHED HERE: whether `--safe-mode` actually
- * suppresses MCP-server loading is a SEPARATE, still-unconfirmed
- * question (see the ISOLATION paragraph below) — conflating that fix
- * with this one is exactly how the `--tools ""` defect nearly escaped a
- * second time layered under a different, harder-to-isolate change. This
- * adapter never passes `--mcp-config` at all (see ISOLATION), so the
- * question does not even arise for `chat()`'s own single-shot path.
+ * `chat()` passes `--disallowedTools "*"`, never `--tools ""` (read as "not
+ * set") and never `--allowedTools` (additive, not a restriction), and checks
+ * the `init` event's `tools` on every call (see TOOL-SAFETY VERIFICATION
+ * below): a flag is an intention, the `init` event is the observable. Whether
+ * `--safe-mode` suppresses MCP-server loading is a separate, unconfirmed
+ * question that `chat()` does not depend on (see ISOLATION below).
+ * Evidence and history: docs/claude-cli-held-session.md
  *
  * TOOL-SAFETY VERIFICATION — THE MECHANISM. `chat()` builds its stdin as
  * ONE `{"type":"user","message":{"role":"user","content":"..."}}` line
@@ -100,8 +61,9 @@
  * top-level field and maps directly to `ChatReply.stopReason`. `usage`
  * carries `input_tokens` / `output_tokens` / `cache_read_input_tokens` /
  * `cache_creation_input_tokens`. There is NO version field anywhere in
- * the payload — `resolveCliVersion()`'s memoized `claude --version`
- * spawn (below) is the ONLY source of `substrateVersion`. `is_error:
+ * the payload — `resolveCliVersion()`'s memoized `claude --version` run
+ * (the probe this file registers in version.ts) is the ONLY source of
+ * `substrateVersion`. `is_error:
  * true` CAN APPEAR ALONGSIDE A ZERO EXIT CODE, and — confirmed by a real
  * invocation — CAN APPEAR ALONGSIDE `subtype: "success"`: `subtype`
  * describes how the request/response cycle ended, not whether the
@@ -226,8 +188,8 @@
  * independently re-confirmed `--safe-mode`'s own documented MCP/
  * CLAUDE.md suppression by direct observation, so it is not relied on
  * alone, and whether it actually holds remains a SEPARATE, open
- * question this change does not touch (see the SECURITY CORRECTION
- * paragraph above).
+ * question this change does not touch (evidence and history:
+ * docs/claude-cli-held-session.md).
  *
  * ═════════════════════════════════════════════════════════════
  * SESSION-HOLDING TRANSPORT (wave 3) — chatWithToolLoop, chatWithTools,
@@ -237,10 +199,10 @@
  * path — spawn once, one exchange, exit. `session.ts` (spawn-once,
  * held-across-turns) and `mcp-bridge.ts` (the embedded, authenticated
  * MCP tool bridge a tool-bearing session spawns as its own subprocess)
- * are what this section wires into a public surface. See those two
- * files' own headers for the full mechanism and its confirmed-vs-relayed
- * verification history; this paragraph covers only what wiring them here
- * adds.
+ * are what this section wires into a public surface. The mechanism is in
+ * those two files' headers; the evidence and history are in
+ * docs/claude-cli-held-session.md. This paragraph covers only what wiring
+ * them here adds.
  *
  * THE HANDLE IS THE CALLER'S TO HOLD. This package has no concept of a
  * conversation, so a session's lifetime cannot be keyed on one without
@@ -297,6 +259,16 @@
  * already holds it. `chat()`'s session branch (`chatOnSession`, below)
  * carries the identical restriction, for the identical reason.
  *
+ * HELD-SESSION TOOL SAFETY. A held session with tools is given exactly the
+ * caller's tools and every `init` event the command sends is CHECKED, the
+ * first turn needing one before the model's first message: the names in
+ * `init`'s `tools` must be exactly the declared `mcp__llm-tools__<tool>`
+ * names, else the turn fails closed with `CLAUDE_CLI_SESSION_TOOLS_MISMATCH`
+ * (`cliVersion`, `unexpectedTools`, `missingTools`, `reason`), which is not
+ * retryable, and the process is ended. A session with no tools is not checked
+ * and has the single-shot flags.
+ * Evidence and history: docs/claude-cli-held-session.md
+ *
  * PERMISSION DENIALS are surfaced as DATA on
  * `ClaudeCliChatWithToolLoopResult.permissionDenials`, never thrown —
  * see `PermissionDenial`'s own doc comment in session.ts for what an
@@ -344,6 +316,7 @@ import {
   type SystemPromptFile,
 } from './system-prompt-file.js';
 import {
+  CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
   CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE,
   closeSession,
   createSession,
@@ -353,8 +326,15 @@ import {
   SESSION_MAX_HELD,
   SESSION_TURN_TIMEOUT_MS,
   type ClaudeCliSessionHandle,
+  type ClaudeCliSessionToolsMismatchError,
   type PermissionDenial,
 } from './session.js';
+import {
+  parseVersionOutput,
+  registerVersionProbe,
+  resetClaudeCliVersionCacheForTests,
+  resolveCliVersion,
+} from './version.js';
 
 // PROVIDER and the env allowlist (ALLOWED_ENV_VARS / allowedEnv /
 // CLAUDE_CLI_CREDENTIAL_ENV_VAR) moved to env.ts — see that file's own
@@ -371,6 +351,7 @@ export { ALLOWED_ENV_VARS, allowedEnv, CLAUDE_CLI_CREDENTIAL_ENV_VAR, PROVIDER }
 // HOLDING TRANSPORT header section below for the design, and each
 // re-exported name's own doc comment in session.ts for its contract.
 export {
+  CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
   CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE,
   closeSession,
   createSession,
@@ -379,14 +360,17 @@ export {
   SESSION_MAX_HELD,
   SESSION_TURN_TIMEOUT_MS,
   type ClaudeCliSessionHandle,
+  type ClaudeCliSessionToolsMismatchError,
   type PermissionDenial,
 };
 
-/** Flags applied to every invocation. See the file header's SECURITY
- * CORRECTION and TOOL-SAFETY VERIFICATION paragraphs for why this is
- * `--disallowedTools "*"` plus the stream-json input/output pair, not
- * `--tools ""` plus `--output-format json` as before 0.26.3 — and why
- * `--bare` / `--json-schema` / `--allowedTools` are not used instead.
+// Tests of this module clear the version cache through its public entry.
+export { resetClaudeCliVersionCacheForTests };
+
+/** Flags applied to every invocation: `--disallowedTools "*"` plus the
+ * stream-json input/output pair. Why these and not `--tools ""`, `--bare`,
+ * `--json-schema` or `--allowedTools`:
+ * docs/claude-cli-held-session.md#single-call-flags.
  * `--model` is appended only when `model` is supplied — see the file
  * header's MODEL PINNING paragraph; omitting it leaves the CLI's own
  * default model selection untouched. The system prompt is passed as a path —
@@ -406,8 +390,9 @@ function buildArgs(systemPromptPath: string, model: string | undefined): string[
     // --verbose" (exit 1) before producing any stream-json line at all.
     '--verbose',
     // CONFIRMED to remove every built-in tool from context entirely when
-    // named bare, unlike --tools "" — see the file header's SECURITY
-    // CORRECTION paragraph. This adapter never passes --mcp-config, so
+    // named bare, unlike --tools "" — see
+    // docs/claude-cli-held-session.md#single-call-flags. This adapter
+    // never passes --mcp-config, so
     // there is no MCP tool for --disallowedTools's own documented
     // MCP-filtering quirk to matter for on this path.
     '--disallowedTools',
@@ -678,63 +663,8 @@ function determinePrimaryModel(
   return { model: u.canonicalModel ?? key, sawMultipleModels: entries.length > 1, breakdown };
 }
 
-// ── Substrate version, memoized for the process's lifetime ──────────────
-// See the file header — there is NO version field anywhere in the real
-// payload, so this spawn is now the ONLY source of substrateVersion.
-
-let cachedCliVersionPromise: Promise<string | undefined> | null = null;
-
-/** `claude --version`'s stdout is expected to read like `2.1.243 (Claude
- * Code)` — recorded verbatim, trimmed, rather than parsed into parts. Parsing
- * out just the number would assume a stable format this adapter has not
- * independently confirmed; the whole string is unambiguous and just as
- * usable for attribution. */
-function parseVersionOutput(stdout: string): string | undefined {
-  const trimmed = stdout.trim();
-  return trimmed === '' ? undefined : trimmed;
-}
-
-/**
- * Resolve the installed `claude` CLI's version by spawning `claude
- * --version` once and caching the result for every subsequent call in this
- * process. A failure (spawn error, non-zero exit, empty output) caches as
- * `undefined` rather than retrying — the version cannot change mid-run, so
- * a failed lookup is as stable a fact as a successful one, and retrying it
- * on every `chat()` call would reintroduce the extra spawn this exists to
- * avoid.
- */
-function resolveCliVersion(): Promise<string | undefined> {
-  if (!cachedCliVersionPromise) {
-    cachedCliVersionPromise = (async () => {
-      try {
-        // Safe to run without the isolation flags: the probe's argv is only
-        // `--version`, so the CLI prints its version and exits without a
-        // model call, a tool, a hook-bearing session or an MCP server being
-        // started. It does receive CLAUDE_CONFIG_DIR (like every spawn). NOT
-        // established: that `--version` never reads the config dir's
-        // settings.json; that is the same UNVERIFIED hooks question the
-        // CHANGELOG 0.36.0 SECURITY entry records.
-        const { stdout, exitCode } = await runClaudeCli(['--version'], '');
-        if (exitCode !== 0) return undefined;
-        return parseVersionOutput(stdout);
-      } catch {
-        return undefined;
-      }
-    })();
-  }
-  return cachedCliVersionPromise;
-}
-
-/**
- * Test-only: clears the process-wide version cache so tests can observe
- * `resolveCliVersion()`'s spawn-and-cache behaviour in isolation rather
- * than inheriting a value memoized by an earlier test in the same run.
- * Never called from production code — the whole point of the cache is
- * that a real process only needs the version resolved once.
- */
-export function resetClaudeCliVersionCacheForTests(): void {
-  cachedCliVersionPromise = null;
-}
+// The version cache, and why it lives apart, is in version.ts's header; its
+// probe is registered below, after `runClaudeCli`.
 
 import {
   GEN_AI_PROVIDER_ANTHROPIC,
@@ -1198,6 +1128,13 @@ function runClaudeCli(
     child.stdin.end();
   });
 }
+
+// No signal: a shared, memoized lookup must not be cancellable by one
+// caller's abort (see the file header's `abortSignal` paragraph).
+registerVersionProbe(async () => {
+  const result = await runClaudeCli(['--version'], '');
+  return result.exitCode === 0 ? parseVersionOutput(result.stdout) : undefined;
+});
 
 /** {@link ChatOptions}, plus an optional `session` — see this file's
  * header SESSION-HOLDING TRANSPORT section for the full contract.

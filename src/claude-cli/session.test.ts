@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:child_process', () => import('../test-support/claude-child.js'));
@@ -22,12 +22,18 @@ vi.mock('./mcp-bridge.js', async (importOriginal) => {
 import {
   spawn as mockSpawn,
   fakeClaudeChild as fakeChild,
+  queueClaudeOutput,
   queueRunningChild,
   useScratchTmpdir,
   type FakeClaudeChild,
 } from '../test-support/claude-child.js';
 import { createToolBridge } from './mcp-bridge.js';
+import { resetClaudeCliVersionCacheForTests } from './version.js';
+// Registers the real `claude --version` probe the held-session check reads.
+import './index.js';
 import {
+  CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+  TOOL_CHECK_VERSION_WAIT_MS,
   CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE,
   closeSession,
   createSession,
@@ -103,12 +109,32 @@ const ECHO_TOOL: ToolDef = {
 
 const NO_TOOLS = { tools: [], systemPrompt: 'sys', model: undefined };
 
+/** The name the command lists the echo tool under: `mcp__<server>__<tool>`. */
+const ECHO_NAME = 'mcp__llm-tools__echo';
+
+/** The command's first event, listing the tools the session was given. */
+const initLine = (names: string[]) => ({
+  type: 'system',
+  subtype: 'init',
+  tools: names,
+  mcp_servers: [],
+});
+
+const rejectionOf = (turn: Promise<unknown>) =>
+  turn.then(
+    () => {
+      throw new Error('expected the turn to reject, and it resolved');
+    },
+    (err: unknown) => err as Error & Record<string, unknown>
+  );
+
 useScratchTmpdir();
 
 describe('claude-cli session lifecycle (wave 2a)', () => {
   beforeEach(() => {
     mockSpawn.mockReset();
     resetClaudeCliSessionsForTests();
+    resetClaudeCliVersionCacheForTests();
   });
 
   afterEach(() => {
@@ -190,6 +216,15 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
     ]);
   });
 
+  it('spawns a session with no tools in the platform temp directory', async () => {
+    const { child } = fakeChild();
+    mockSpawn.mockImplementationOnce(() => child);
+
+    await getOrCreateSession(createSession(), NO_TOOLS);
+
+    expect((mockSpawn.mock.calls[0][2] as { cwd: string }).cwd).toBe(tmpdir());
+  });
+
   describe('system prompt file', () => {
     let realRm: typeof rm;
     let realWriteFile: typeof writeFile;
@@ -240,6 +275,19 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       });
     });
 
+    /** Resolves once the real `rm` of `dir` has finished, whether it succeeded
+     * or failed. Every other path goes straight to the real `rm`. */
+    const removalSettled = (dir: string) =>
+      new Promise<void>((resolve) => {
+        vi.mocked(rm).mockImplementation(async (path, options) => {
+          try {
+            return await realRm(path, options);
+          } finally {
+            if (path === dir) resolve();
+          }
+        });
+      });
+
     type Ending = (child: FakeClaudeChild, handle: ReturnType<typeof createSession>) => unknown;
 
     it.each<[string, Ending]>([
@@ -259,10 +307,12 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       'removes the system prompt directory once the held session ends — %s',
       async (_name, end) => {
         const { child, handle, atSpawn } = await startSession();
+        const removed = removalSettled(atSpawn.dir);
 
         await end(child, handle);
 
-        await vi.waitFor(() => expect(existsSync(atSpawn.dir)).toBe(false));
+        await removed;
+        expect(existsSync(atSpawn.dir)).toBe(false);
       }
     );
 
@@ -321,7 +371,11 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
     });
 
     it('warns naming the directory, and raises nothing, when it cannot be removed after the held process exits', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let resolveWarned!: () => void;
+      const warned = new Promise<void>((resolve) => {
+        resolveWarned = resolve;
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => resolveWarned());
       const { child, atSpawn } = await startSession();
       vi.mocked(rm).mockImplementation(async (path, options) => {
         if (String(path).includes('claude-cli-system-prompt-')) {
@@ -335,9 +389,8 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
       try {
         child.emit('close', 1, null);
-        await vi.waitFor(() =>
-          expect(warn).toHaveBeenCalledWith(expect.stringContaining(atSpawn.dir))
-        );
+        await warned;
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(atSpawn.dir));
         // Node reports an unhandled rejection only after the microtask queue
         // has drained, which one macrotask turn guarantees.
         await new Promise((resolve) => setImmediate(resolve));
@@ -576,7 +629,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       // inferring it from child.kill's call count (closeSession kills
       // the process either way), but by asking node:events directly
       // whether the listener is still attached to the signal.
-      const { child, written } = fakeChild();
+      const { child, wrote } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
       const controller = new AbortController();
@@ -592,7 +645,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       // Let the turn's async setup actually land — stdin written,
       // session.pending set, abort listener registered — before killing
       // the session out from under it.
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
 
       await closeSession(session);
@@ -761,51 +814,54 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
   });
 
   describe('tool-arming — the real embedded bridge, driven end-to-end', () => {
-    // A prior review REJECTED this wave: every runSessionTurn call in
-    // this file passed tools: [] — the executor-required guard
-    // (session.ts:746), the bridge.arm() call (:771), and the real
-    // armed.toolUses/toolResults return (:877-878) were all completely
-    // unexercised, and undisclosed as a deliberate gap. This closes it —
-    // not with a mock, but by driving the REAL createToolBridge the same
-    // way the 'concurrent first use' tests above already rely on it
-    // being real, and sending a genuine tools/call over its actual
-    // loopback socket, exactly as mcp-bridge.test.ts's own sendToolCall
-    // does standalone.
-    it('arms the real bridge via runSessionTurn, forwards a genuine tools/call through it to the caller executor, and returns the populated toolUses/toolResults', async () => {
-      const { child, emitLine } = fakeChild();
-      mockSpawn.mockImplementationOnce(() => child);
+    // Every turn `armedTurn` started, so the teardown can settle it.
+    const startedTurns: {
+      session: ReturnType<typeof createSession>;
+      turn: Promise<unknown>;
+      wrote: (n: number) => Promise<void>;
+    }[] = [];
+
+    /** Resolves when the turn settles either way; handles its rejection. */
+    const settled = (turn: Promise<unknown>) =>
+      turn.then(
+        () => undefined,
+        () => undefined
+      );
+
+    afterEach(async () => {
+      for (const { session, turn, wrote } of startedTurns) {
+        await Promise.race([wrote(1), settled(turn)]);
+        await closeSession(session);
+        await settled(turn);
+      }
+      startedTurns.length = 0;
+      vi.mocked(createToolBridge).mockReset();
+    });
+
+    const REFUSAL = {
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: "claude-cli: tool call refused: this session's tools have not been checked",
+        },
+      ],
+    };
+    const ECHOED = {
+      isError: false,
+      content: [{ type: 'text', text: 'echoed: {"text":"hello"}' }],
+    };
+    const ECHO_USE = { id: 'call-1', name: 'echo', input: { text: 'hello' } };
+
+    // The turn arms the bridge before it writes the message to the command's
+    // stdin, so the write is the public signal that the bridge is armed.
+    async function armedTurn() {
+      const fake = fakeChild();
+      mockSpawn.mockImplementationOnce(() => fake.child);
       const session = createSession();
 
-      // getOrCreateSession first, directly, purely to get a handle on the
-      // REAL (unmocked) ToolBridge createToolBridge builds. runSessionTurn
-      // below reuses this EXACT session (identical binding) rather than
-      // spawning a second one — this is how the test reaches the bridge
-      // runSessionTurn itself is about to arm.
-      const held = await getOrCreateSession(session, {
-        tools: [ECHO_TOOL],
-        systemPrompt: 'sys',
-        model: undefined,
-      });
-      expect(held.bridge).not.toBeNull();
-      const bridge = held.bridge!;
-      const { port, token } = await bridgeConnectionInfo(bridge);
-
-      // Wrap arm() so this test knows the EXACT moment runSessionTurn's
-      // own call arms the bridge, rather than racing a real TCP connection
-      // against an internal step this test has no other way to observe.
-      const originalArm = bridge.arm.bind(bridge);
-      let armedSignal!: () => void;
-      const armed = new Promise<void>((resolve) => {
-        armedSignal = resolve;
-      });
-      bridge.arm = (executor, maxToolCalls) => {
-        const state = originalArm(executor, maxToolCalls);
-        armedSignal();
-        return state;
-      };
-
       const seenByExecutor: unknown[] = [];
-      const turnPromise = runSessionTurn({
+      const turn = runSessionTurn({
         session,
         systemPrompt: 'sys',
         message: 'call the tool',
@@ -816,39 +872,660 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         },
         maxToolCalls: 5,
       });
+      startedTurns.push({ session, turn, wrote: fake.wrote });
+      await Promise.race([
+        fake.wrote(1),
+        turn.then(
+          () => {
+            throw new Error('test setup: the turn settled before writing its message');
+          },
+          (err: unknown) => {
+            throw err;
+          }
+        ),
+      ]);
 
-      await armed;
-
-      // This is what the generated shim would send on a genuine tools/call
-      // from `claude` — proving the bridge armed by THIS runSessionTurn
-      // call is the SAME live bridge that answers it, not a second one.
-      const callResp = await sendRealToolCall(port, {
-        id: 'call-1',
-        name: 'echo',
-        arguments: { text: 'hello' },
-        token,
+      const [, args] = mockSpawn.mock.calls[0] as [string, string[]];
+      const { port, token } = await bridgeConnectionInfo({
+        mcpConfigPath: args[args.indexOf('--mcp-config') + 1],
       });
-      expect(callResp.result?.isError).toBe(false);
-      expect(callResp.result?.content[0].text).toBe('echoed: {"text":"hello"}');
 
-      // Now let the turn settle, as an ordinary stream-json result would.
-      emitLine({ type: 'result', result: 'done' });
-      const turnResult = await turnPromise;
+      const call = (id: string) =>
+        sendRealToolCall(port, { id, name: 'echo', arguments: { text: 'hello' }, token });
+      return { ...fake, turn, call, seenByExecutor };
+    }
 
-      expect(seenByExecutor).toEqual([{ id: 'call-1', name: 'echo', input: { text: 'hello' } }]);
-      expect(turnResult.toolUses).toEqual([
-        { id: 'call-1', name: 'echo', input: { text: 'hello' } },
+    /** One tool call sent before the command has emitted any line. */
+    async function callBeforeInit() {
+      const armedState = await armedTurn();
+      queueClaudeOutput('2.1.339 (Claude Code)\n');
+      const rejection = rejectionOf(armedState.turn);
+      const callResp = await armedState.call('call-1');
+      return { ...armedState, rejection, callResp };
+    }
+
+    /** One tool call sent after a matching `init`, then the turn's result. */
+    async function callAfterInit() {
+      const armedState = await armedTurn();
+      armedState.emitLine(initLine([ECHO_NAME]));
+      const callResp = await armedState.call('call-1');
+      armedState.emitLine({ type: 'result', result: 'done' });
+      const turnResult = await armedState.turn;
+      return { ...armedState, callResp, turnResult };
+    }
+
+    /** Hands the next spawned session the real bridge with only `close` held, so
+     * a call can reach the gate before the session's refusal has closed the
+     * bridge, as in the review finding. The gate is not exported, so this is the
+     * only way to reach it through the public path. A disarmed bridge answers
+     * with different text ("no tool call is expected right now"), so the
+     * `REFUSAL` text in the tests below can only come from the gate.
+     * Returns the release of the real close. */
+    function holdBridgeClose(): () => Promise<void> {
+      let realClose: (() => Promise<void>) | undefined;
+      vi.mocked(createToolBridge).mockImplementationOnce(async (...args) => {
+        const actual = await vi.importActual<typeof import('./mcp-bridge.js')>('./mcp-bridge.js');
+        const bridge = await actual.createToolBridge(...args);
+        realClose = () => bridge.close();
+        return { ...bridge, close: async () => {} };
+      });
+      return async () => {
+        await realClose?.();
+      };
+    }
+
+    /** A matching `init`, then the given later `init` lines, then one tool call,
+     * with the bridge's close held; waits for the turn's rejection. */
+    async function callAfterRefusingInits(...laterInits: Record<string, unknown>[]) {
+      const release = holdBridgeClose();
+      const armedState = await armedTurn();
+      try {
+        armedState.emitLine(initLine([ECHO_NAME]));
+        queueClaudeOutput('2.1.339 (Claude Code)\n');
+        const rejection = rejectionOf(armedState.turn);
+        for (const line of laterInits) armedState.emitLine(line);
+        const callResp = await armedState.call('call-1');
+        await rejection;
+        return { ...armedState, callResp };
+      } finally {
+        await release();
+      }
+    }
+
+    /** A matching `init`, then one tool call, with the bridge's close held; the
+     * turn then ends with a result. */
+    async function callAfterMatchingInitWithCloseHeld() {
+      const release = holdBridgeClose();
+      const armedState = await armedTurn();
+      try {
+        armedState.emitLine(initLine([ECHO_NAME]));
+        const callResp = await armedState.call('call-1');
+        armedState.emitLine({ type: 'result', result: 'done' });
+        await armedState.turn;
+        return { ...armedState, callResp };
+      } finally {
+        await release();
+      }
+    }
+
+    it('a tool call after a matching init and then an init listing Bash is refused and never reaches the executor', async () => {
+      const { callResp, seenByExecutor } = await callAfterRefusingInits(
+        initLine([ECHO_NAME, 'Bash'])
+      );
+      expect({ result: callResp.result, executed: seenByExecutor }).toEqual({
+        result: REFUSAL,
+        executed: [],
+      });
+    });
+
+    it('a tool call after a matching init and then an unreadable init is refused and never reaches the executor', async () => {
+      const { callResp, seenByExecutor } = await callAfterRefusingInits({
+        ...initLine([]),
+        tools: 'Bash',
+      });
+      expect({ result: callResp.result, executed: seenByExecutor }).toEqual({
+        result: REFUSAL,
+        executed: [],
+      });
+    });
+
+    it('a tool call after a refusing init and then a matching init is refused and never reaches the executor', async () => {
+      const { callResp, seenByExecutor } = await callAfterRefusingInits(
+        initLine([ECHO_NAME, 'Bash']),
+        initLine([ECHO_NAME])
+      );
+      expect({ result: callResp.result, executed: seenByExecutor }).toEqual({
+        result: REFUSAL,
+        executed: [],
+      });
+    });
+
+    it('a tool call refused at the gate after a later init listing Bash makes no second refusal, so logs nothing', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await callAfterRefusingInits(initLine([ECHO_NAME, 'Bash']));
+        expect(warn.mock.calls).toEqual([]);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("a tool call after a matching init reaches the executor while the bridge's close is held", async () => {
+      const { callResp } = await callAfterMatchingInitWithCloseHeld();
+      expect(callResp.result).toEqual(ECHOED);
+    });
+
+    it('a tool call before any init is answered isError with the fixed refusal text', async () => {
+      const { callResp, rejection } = await callBeforeInit();
+      await rejection;
+      expect(callResp.result).toEqual(REFUSAL);
+    });
+
+    it('a tool call before any init never reaches the executor', async () => {
+      const { seenByExecutor, rejection } = await callBeforeInit();
+      await rejection;
+      expect(seenByExecutor).toEqual([]);
+    });
+
+    it('a tool call before any init fails the turn as no-init', async () => {
+      const { rejection } = await callBeforeInit();
+      expect(await rejection).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'no-init',
+      });
+    });
+
+    // A refused session closes its bridge, so both calls are sent before either
+    // is answered; the second finds the bridge disarmed and is refused by it.
+    async function twoCallsBeforeInit() {
+      const armedState = await armedTurn();
+      queueClaudeOutput('2.1.339 (Claude Code)\n');
+      const rejection = rejectionOf(armedState.turn);
+      const [first, second] = await Promise.all([
+        armedState.call('call-1'),
+        armedState.call('call-2'),
       ]);
-      expect(turnResult.toolResults).toEqual([
-        { toolUseId: 'call-1', content: 'echoed: {"text":"hello"}', isError: false },
+      await rejection;
+      return { ...armedState, first, second };
+    }
+
+    it('a second tool call before any init is answered isError', async () => {
+      const { second } = await twoCallsBeforeInit();
+      expect(second.result?.isError).toBe(true);
+    });
+
+    it('a second tool call before any init does not refuse the session again', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const { child } = await twoCallsBeforeInit();
+        expect({ warned: warn.mock.calls.length, kills: child.kill.mock.calls.length }).toEqual({
+          warned: 0,
+          kills: 1,
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("a tool call after a matching init is answered with the executor's output", async () => {
+      const { callResp } = await callAfterInit();
+      expect(callResp.result).toEqual(ECHOED);
+    });
+
+    it("a tool call after a matching init is returned in the turn's toolUses and toolResults", async () => {
+      const { turnResult } = await callAfterInit();
+      expect({ toolUses: turnResult.toolUses, toolResults: turnResult.toolResults }).toEqual({
+        toolUses: [ECHO_USE],
+        toolResults: [{ toolUseId: 'call-1', content: 'echoed: {"text":"hello"}', isError: false }],
+      });
+    });
+  });
+
+  describe('a held session with tools: init check', () => {
+    const VERSION = '2.1.339 (Claude Code)';
+    const RESULT = { type: 'result', result: 'ok' };
+
+    const startToolTurn = (session: ReturnType<typeof createSession>) =>
+      runSessionTurn({
+        session,
+        systemPrompt: 'sys',
+        message: 'hi',
+        tools: [ECHO_TOOL],
+        executor: async () => 'unused',
+        maxToolCalls: 1,
+      });
+
+    /** A first turn with tools on a fresh session, spawned as a stand-in
+     * that, once the turn is written, emits `lines`. `probe` queues the
+     * stand-in for the `claude --version` run a mismatch then makes; queued
+     * after the session's own spawn, as that is the order they are made in. */
+    function driveToolTurn(lines: unknown[], probe: () => void = queueVersion) {
+      const fake = fakeChild();
+      mockSpawn.mockImplementationOnce(() => fake.child);
+      probe();
+      const session = createSession();
+      const turn = startToolTurn(session);
+      void fake.wrote(1).then(() => lines.forEach(fake.emitLine));
+      return { ...fake, session, turn };
+    }
+
+    /** What `claude --version` answers the probe a mismatch makes. */
+    const queueVersion = () => queueClaudeOutput(VERSION + '\n');
+    const queueVersionFailure = () =>
+      mockSpawn.mockImplementationOnce(() => {
+        const { child } = fakeChild();
+        queueMicrotask(() => child.emit('close', 1, null));
+        return child;
+      });
+
+    it('spawns a session with tools with the decided flags', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+      await turn;
+
+      expect(mockSpawn.mock.calls[0][1]).toEqual([
+        '-p',
+        '--system-prompt-file',
+        expect.any(String),
+        '--input-format',
+        'stream-json',
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--tools',
+        '',
+        '--allowedTools',
+        ECHO_NAME,
+        '--setting-sources',
+        'project',
+        '--strict-mcp-config',
+        '--mcp-config',
+        expect.any(String),
+        '--no-session-persistence',
       ]);
+    });
+
+    it("spawns a session with tools in its system prompt file's directory", async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+      await turn;
+
+      const [, args, options] = mockSpawn.mock.calls[0] as [string, string[], { cwd: string }];
+      expect(options.cwd).toBe(dirname(args[args.indexOf('--system-prompt-file') + 1]));
+    });
+
+    it('an init listing exactly the declared tools lets the turn run', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+
+      await expect(turn).resolves.toMatchObject({ text: 'ok' });
+    });
+
+    it('an init listing a tool beyond the declared ones fails the turn and names it', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'tools-mismatch',
+        unexpectedTools: ['Bash'],
+        missingTools: [],
+      });
+    });
+
+    it('an init missing a declared tool fails the turn and names it in its mcp__ form', async () => {
+      const { turn } = driveToolTurn([initLine([]), RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'tools-mismatch',
+        unexpectedTools: [],
+        missingTools: [ECHO_NAME],
+      });
+    });
+
+    it("a later turn's init listing a tool beyond the declared ones fails that turn", async () => {
+      const first = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+      await first.turn;
+      const second = startToolTurn(first.session);
+      void first.wrote(2).then(() => {
+        first.emitLine(initLine([ECHO_NAME, 'Bash']));
+        first.emitLine(RESULT);
+      });
+
+      expect(await rejectionOf(second)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        unexpectedTools: ['Bash'],
+      });
+    });
+
+    it('a result before any init fails the turn as no-init', async () => {
+      const { turn } = driveToolTurn([RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'no-init',
+        missingTools: [ECHO_NAME],
+      });
+    });
+
+    it('an assistant event before any init fails the turn as no-init', async () => {
+      const { turn } = driveToolTurn([{ type: 'assistant' }, RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'no-init',
+      });
+    });
+
+    it('an init whose tools is not a list of names fails the turn as init-unreadable', async () => {
+      const { turn } = driveToolTurn([{ ...initLine([]), tools: 'Bash' }, RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'init-unreadable',
+      });
+    });
+
+    it('an unreadable init says its tools list could not be read, not that no init came', async () => {
+      const { turn } = driveToolTurn([{ ...initLine([]), tools: 'Bash' }, RESULT]);
+
+      expect((await rejectionOf(turn)).message).toMatch(
+        /init event whose tools list could not be read/
+      );
+    });
+
+    it('a failed result before any init fails the turn as failed-before-init', async () => {
+      const { turn } = driveToolTurn([{ type: 'result', is_error: true, result: 'Not logged in' }]);
+
+      expect(await rejectionOf(turn)).toMatchObject({
+        code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+        reason: 'failed-before-init',
+      });
+    });
+
+    it('a failed-before-init message names a login failure as the cause and none of the command text', async () => {
+      const { turn } = driveToolTurn([{ type: 'result', is_error: true, result: 'Not logged in' }]);
+
+      const { message } = await rejectionOf(turn);
+      expect({
+        namesLogin: /start-up or login failure/.test(message),
+        repeatsCommandText: message.includes('Not logged in'),
+        offersVersionRemedy: message.includes('use a claude version'),
+      }).toEqual({ namesLogin: true, repeatsCommandText: false, offersVersionRemedy: false });
+    });
+
+    it('the version in the message is quoted, so a control character in it is escaped', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT], () =>
+        queueClaudeOutput('2.1.339\nINJECTED\n')
+      );
+
+      expect((await rejectionOf(turn)).message).toContain('claude "2.1.339\\nINJECTED"');
+    });
+
+    it('a mismatching init that arrives before the turn is written fails the turn with the typed error and logs nothing', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const fake = fakeChild();
+        let writtenWhenEmitted = -1;
+        mockSpawn.mockImplementationOnce(() => {
+          queueMicrotask(() => {
+            writtenWhenEmitted = fake.written.length;
+            fake.emitLine(initLine([ECHO_NAME, 'Bash']));
+          });
+          return fake.child;
+        });
+        queueVersion();
+
+        // session.ts decides warn-or-reject in one callback, before the rejection reaches here.
+        const err = await rejectionOf(startToolTurn(createSession()));
+
+        expect({
+          code: err.code,
+          unexpected: err.unexpectedTools,
+          writtenWhenEmitted,
+          writtenAtEnd: fake.written,
+          warned: warn.mock.calls.length,
+        }).toEqual({
+          code: CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE,
+          unexpected: ['Bash'],
+          writtenWhenEmitted: 0,
+          writtenAtEnd: [],
+          warned: 0,
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('an init listing a declared tool twice is accepted as listing exactly the declared tools', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, ECHO_NAME]), RESULT]);
+
+      await expect(turn).resolves.toMatchObject({ text: 'ok' });
+    });
+
+    it('a later turn with no fresh init runs on a session whose first init matched', async () => {
+      const first = driveToolTurn([initLine([ECHO_NAME]), RESULT]);
+      await first.turn;
+      const second = startToolTurn(first.session);
+      void first.wrote(2).then(() => first.emitLine(RESULT));
+
+      await expect(second).resolves.toMatchObject({ text: 'ok' });
+    });
+
+    it('the mismatch message tells the reader what to do', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+      expect((await rejectionOf(turn)).message).toMatch(
+        /use a claude version the check passes on, or report/
+      );
+    });
+
+    it("the failed session's process is killed", async () => {
+      const { turn, child } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+      await rejectionOf(turn);
+
+      expect(child.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('the process of a session refused as no-init is killed', async () => {
+      const { turn, child } = driveToolTurn([RESULT]);
+      await rejectionOf(turn);
+
+      expect(child.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('the next call on the failed session spawns a new process', async () => {
+      const { turn, session } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+      await rejectionOf(turn);
+      const next = fakeChild();
+      mockSpawn.mockImplementationOnce(() => next.child);
+
+      const held = await getOrCreateSession(session, {
+        tools: [ECHO_TOOL],
+        systemPrompt: 'sys',
+        model: undefined,
+      });
+
+      expect(held.child).toBe(next.child);
+    });
+
+    it('a mismatching init with no turn pending kills the process', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const { child, emitLine } = fakeChild();
+        mockSpawn.mockImplementationOnce(() => child);
+        queueVersion();
+        await getOrCreateSession(createSession(), {
+          tools: [ECHO_TOOL],
+          systemPrompt: 'sys',
+          model: undefined,
+        });
+
+        emitLine(initLine([ECHO_NAME, 'Bash']));
+
+        expect(child.kill).toHaveBeenCalledTimes(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('a mismatching init with no turn pending is logged with the code and the reason but no tool name or version', async () => {
+      let resolveWarned!: () => void;
+      const warned = new Promise<void>((resolve) => {
+        resolveWarned = resolve;
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => resolveWarned());
+      try {
+        const { child, emitLine } = fakeChild();
+        mockSpawn.mockImplementationOnce(() => child);
+        queueVersion();
+        await getOrCreateSession(createSession(), {
+          tools: [ECHO_TOOL],
+          systemPrompt: 'sys',
+          model: undefined,
+        });
+
+        emitLine(initLine([ECHO_NAME, 'Bash']));
+
+        await warned;
+        expect(warn).toHaveBeenCalledTimes(1);
+        const logged = String(warn.mock.calls[0][0]);
+        expect({
+          startsWithCode: logged.startsWith(`${CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE}: `),
+          namesReason: logged.includes('(tools-mismatch)'),
+          leaks: [logged.includes('Bash'), logged.includes(ECHO_NAME), logged.includes(VERSION)],
+        }).toEqual({ startsWithCode: true, namesReason: true, leaks: [false, false, false] });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('a mismatching init followed by a result produces one refusal and no log', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+        // session.ts decides warn-or-reject in one callback, before the rejection reaches here.
+        const err = await rejectionOf(turn);
+
+        expect({ reason: err.reason, warned: warn.mock.calls.length }).toEqual({
+          reason: 'tools-mismatch',
+          warned: 0,
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('a tool name with a newline is escaped in the message and raw in the field', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash\nINJECTED']), RESULT]);
+
+      const err = await rejectionOf(turn);
+
+      expect({
+        raw: err.unexpectedTools,
+        messageHasNewline: err.message.includes('\n'),
+        messageHasEscaped: err.message.includes('Bash\\nINJECTED'),
+      }).toEqual({ raw: ['Bash\nINJECTED'], messageHasNewline: false, messageHasEscaped: true });
+    });
+
+    it("the mismatch error carries the stand-in's version", async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+      expect(await rejectionOf(turn)).toMatchObject({ cliVersion: VERSION });
+    });
+
+    it('the mismatch error says unknown when claude --version fails', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT], queueVersionFailure);
+
+      const err = await rejectionOf(turn);
+      expect({ cliVersion: err.cliVersion, message: err.message }).toEqual({
+        cliVersion: undefined,
+        message: expect.stringContaining('claude unknown '),
+      });
+    });
+
+    /** A mismatch whose `claude --version` never answers, with only the timer
+     * the error's wait for it is made of faked. Real timers and the probe's
+     * child are put back here, not left to the outer `afterEach`. */
+    async function withSilentVersionProbe(
+      body: (turn: Promise<unknown>, isSettled: () => boolean) => Promise<void>
+    ) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const probe = fakeChild();
+      let resolveProbeSpawned!: () => void;
+      const probeSpawned = new Promise<void>((resolve) => {
+        resolveProbeSpawned = resolve;
+      });
+      try {
+        const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT], () =>
+          mockSpawn.mockImplementationOnce(() => {
+            resolveProbeSpawned();
+            return probe.child;
+          })
+        );
+        let settled = false;
+        void turn.then(
+          () => (settled = true),
+          () => (settled = true)
+        );
+        await probeSpawned;
+        await body(turn, () => settled);
+      } finally {
+        vi.useRealTimers();
+        probe.child.emit('close', 1, null);
+      }
+    }
+
+    it('a mismatch whose version has not arrived is still pending just before the bound', async () => {
+      await withSilentVersionProbe(async (_turn, isSettled) => {
+        vi.advanceTimersByTime(TOOL_CHECK_VERSION_WAIT_MS - 1);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(isSettled()).toBe(false);
+      });
+    });
+
+    it('a mismatch whose version never arrives is refused at the bound with the version undefined', async () => {
+      await withSilentVersionProbe(async (turn) => {
+        vi.advanceTimersByTime(TOOL_CHECK_VERSION_WAIT_MS);
+
+        expect((await rejectionOf(turn)).cliVersion).toBeUndefined();
+      });
+    });
+
+    it('the mismatch error is not retryable', async () => {
+      const { turn } = driveToolTurn([initLine([ECHO_NAME, 'Bash']), RESULT]);
+
+      expect(classifyLlmError(await rejectionOf(turn))).toEqual({
+        kind: 'other',
+        retryable: false,
+      });
+    });
+
+    // A session with no tools has the single-shot flags: they are pinned by the
+    // `--strict-mcp-config`/`--safe-mode`/`--disallowedTools *` cases and the
+    // full-argv case near the top of this file, its cwd by the `tmpdir()` case.
+    it('a session with no tools runs its turn without being checked, whatever its init lists', async () => {
+      const { child, wrote, emitLine } = fakeChild();
+      mockSpawn.mockImplementationOnce(() => child);
+      const turn = runSessionTurn({
+        session: createSession(),
+        systemPrompt: 'sys',
+        message: 'hi',
+        tools: [],
+        maxToolCalls: 0,
+      });
+      void wrote(1).then(() => {
+        emitLine(initLine(['Bash']));
+        emitLine(RESULT);
+      });
+
+      await expect(turn).resolves.toMatchObject({ text: 'ok' });
     });
   });
 
   describe('the per-turn watchdog', () => {
     it('kills the process and refuses rather than hanging when no terminal result event ever arrives', async () => {
       vi.useFakeTimers();
-      const { child, written } = fakeChild();
+      const { child, wrote } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -861,7 +1538,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       });
       // Nothing ever arrives on stdout for this turn.
       const assertion = expect(pending).rejects.toThrow(/timed out/);
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       await vi.advanceTimersByTimeAsync(SESSION_TURN_TIMEOUT_MS + 1);
       await assertion;
       expect(child.kill).toHaveBeenCalledTimes(1);
@@ -869,7 +1546,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
     it('the timeout rejection is a plain Error carrying a code to recognise it by, which classifies as a timeout', async () => {
       vi.useFakeTimers();
-      const { child, written } = fakeChild();
+      const { child, wrote } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -880,7 +1557,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       }).catch((e: unknown) => e);
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       await vi.advanceTimersByTimeAsync(SESSION_TURN_TIMEOUT_MS + 1);
       const rejection = await settled;
 
@@ -1223,7 +1900,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
   describe('bounds', () => {
     it("does not evict a session while a turn is still in flight, even past the idle timeout — only the per-turn watchdog governs a turn's own length", async () => {
       vi.useFakeTimers();
-      const { child, written, emitLine } = fakeChild();
+      const { child, wrote, emitLine } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -1234,7 +1911,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       });
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       // Advance well past the idle timeout while the turn is still pending —
       // a long single turn must stay safe; only a long GAP between turns
       // should ever trip the idle timer.
@@ -1248,7 +1925,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
 
     it('resumes the idle countdown only once a turn settles, so a gap AFTER that point does evict', async () => {
       vi.useFakeTimers();
-      const { child, written, emitLine } = fakeChild();
+      const { child, wrote, emitLine } = fakeChild();
       mockSpawn.mockImplementationOnce(() => child);
       const session = createSession();
 
@@ -1259,7 +1936,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         tools: [],
         maxToolCalls: 0,
       });
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       emitLine({ type: 'result', result: 'first' });
       await p1;
 
@@ -1312,7 +1989,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
       // turn starts — the least-recently-used entry once SESSION_MAX_HELD
       // more sessions land after it, which is exactly what
       // evictOverCapacity picks, with NO check for an in-flight turn.
-      const { child: victimChild, written } = fakeChild();
+      const { child: victimChild, wrote } = fakeChild();
       mockSpawn.mockImplementationOnce(() => victimChild);
       const victim = createSession();
       const controller = new AbortController();
@@ -1324,7 +2001,7 @@ describe('claude-cli session lifecycle (wave 2a)', () => {
         maxToolCalls: 0,
         signal: controller.signal,
       });
-      await vi.waitFor(() => expect(written).toHaveLength(1));
+      await wrote(1);
       expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
 
       // Fill up to (but not over) the cap with idle sessions — `victim`

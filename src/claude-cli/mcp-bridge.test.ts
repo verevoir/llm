@@ -190,6 +190,49 @@ describe('claude-cli mcp-bridge', () => {
     expect(state.toolResults[1].isError).toBe(true);
   });
 
+  it('answers and records a call whose executor is still pending when the bridge is closed', async () => {
+    const bridge = await bridgeFor([ECHO_TOOL]);
+    const port = await bridgePort(bridge);
+    const token = await bridgeToken(bridge);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const executorStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const state = bridge.arm(async () => {
+      started();
+      await gate;
+      return 'late';
+    }, 5);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const pendingResp = sendToolCall(port, { id: 'p1', name: 'echo', arguments: {}, token });
+      await executorStarted;
+      const closing = bridge.close();
+      release();
+      const resp = await pendingResp;
+      await closing;
+      await new Promise((r) => setImmediate(r));
+
+      expect({
+        text: resp.result?.content[0].text,
+        recorded: state.toolResults,
+        unhandled,
+      }).toEqual({
+        text: 'late',
+        recorded: [{ toolUseId: 'p1', content: 'late', isError: false }],
+        unhandled: [],
+      });
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   describe("authentication — the loopback port requires the bridge's own shared secret", () => {
     // THE REPRODUCTION, for the record: before this mechanism existed,
     // 'forwards an armed tools/call to the executor and returns its

@@ -158,6 +158,51 @@ under …`: make `TMPDIR` a writable directory with free space. If it cannot be
 removed, the call's outcome is unchanged and a warning names the directory to
 delete.
 
+**`claude-cli` held session with tools.** A held session that has tools (the
+caller's, through the embedded bridge) is given exactly those tools and is
+checked to have been (every `init` the command sends is checked). It is spawned
+with:
+
+| Flag                                     | Admits or excludes                                                                             |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `--tools ""`                             | excludes every built-in tool on 2.1.339 (the check catches a version that reads it as not set) |
+| `--allowedTools` naming each bridge tool | admits the bridge's tools without a prompt                                                     |
+| `--setting-sources project`              | meant to exclude user and local settings, hooks, permissions and plugins (unconfirmed)         |
+| `--strict-mcp-config`, `--mcp-config`    | admits only the bridge as an MCP server                                                        |
+| `--no-session-persistence`               | asks the command to keep no session history (its effect is not observed here)                  |
+| no `--safe-mode`                         | left out: on 2.1.339 it switches the bridge off                                                |
+
+and its working directory is the system prompt file's own `0700` directory,
+which holds nothing else for `project` settings to load. A session with no tools
+has the single-shot flags and the temporary directory, and is not checked.
+
+**What a flag of the command does has changed between its versions more than
+once**, so
+the flags are the means and the check is what is trusted. Every `system`/`init`
+event the command sends is compared, by the names in `tools`, with the expected
+`mcp__llm-tools__<tool>` names as a set, and the first turn must be preceded by
+one; one more, one fewer, or an `assistant` or `result` event or a tool call
+before any `init`, fails the turn (see "What is new on a thrown error", under Failures) and
+ends the process. No tool call runs before the first `init` check has passed or
+after the session has been refused. Such a call is answered `isError` with a
+fixed text and never reaches the executor. Any close of the session disarms the
+bridge at once, and only an executor already started completes. A later turn with no fresh `init` is not refused, as the tool
+set is fixed at spawn. There is no retry and no fallback to other flags.
+
+**What is not confirmed about the machine's own configuration.** User and local
+settings, with their hooks, permissions and plugins, are meant to be excluded by
+`--setting-sources project`; that is unconfirmed. The one exception is managed
+policy settings, which can carry hooks: the command is not known to offer a flag
+that skips them, and skipping an administrator's enforced policy would defeat
+it. User memory (`~/.claude/CLAUDE.md`), CLAUDE.md files in parent directories,
+user skills and custom commands may load; they add text, not tools, and a tool
+any of them brought would fail the check. An MCP server that declares no tools
+is excluded by `--strict-mcp-config` and not checked at run time.
+
+Which flag was seen to do what, on which version, and the corrections made:
+[docs/claude-cli-held-session.md](docs/claude-cli-held-session.md). That
+document is in the repository and is not shipped in the installed package.
+
 ## Naming a model
 
 Every call takes a `modelClass` (`'reasoning' | 'drafting' | 'extraction'`,
@@ -247,8 +292,8 @@ class names the Anthropic and OpenAI SDKs give a request that never got a
 response. The error's message text is never read. You can also call it on an
 error from your own SDK call.
 
-**What is new on a thrown error.** Thrown errors are otherwise unchanged; there
-are two additions:
+**What is new on a thrown error.** Thrown errors are otherwise unchanged; these
+are the additions:
 
 - **`EmptyResponseError`.** When `chat()` gets no text back, the error is now an
   instance of this exported class (`extends Error`) where it was a plain
@@ -263,6 +308,32 @@ are two additions:
   `@verevoir/llm/claude-cli` as `CLAUDE_CLI_SESSION_TURN_TIMEOUT_CODE`),
   alongside its unchanged message. The idle timeout already carried
   `CLAUDE_CLI_IDLE_TIMEOUT`.
+- **`CLAUDE_CLI_SESSION_TOOLS_MISMATCH` on a held session with tools.** When the
+  command's `init` event did not list exactly the declared tools, the turn
+  rejects with an `Error` whose `.code` is that (exported from
+  `@verevoir/llm/claude-cli` as `CLAUDE_CLI_SESSION_TOOLS_MISMATCH_CODE`, with
+  the type `ClaudeCliSessionToolsMismatchError`). It carries `cliVersion`
+  (`undefined` when `claude --version` could not be read; the message then says
+  `unknown`), `unexpectedTools` (whatever the command listed that was not
+  declared, such as `Bash` or `mcp__other__x`; escaped in the message, raw in
+  the field), `missingTools` (declared, as `mcp__llm-tools__<tool>`), and
+  `reason`, one of four, each with its own remedy in the message:
+  `'tools-mismatch'` (an `init` listed other tools), `'init-unreadable'` (an
+  `init` came but its `tools` could not be read), `'failed-before-init'` (a
+  `result` with `is_error: true` came before any `init`, likely a start-up or
+  login failure: check that `claude` runs and is logged in from the same
+  environment) and `'no-init'` (any other `assistant` or `result`, or a tool call,
+  came before any `init`; such a call, like any after the session has been
+  refused, is answered `isError` and never reaches the executor). None repeats the command's own text. A process that exits
+  before sending any event keeps its own error, which names the exit code or
+  signal. The error is not retryable. For `'tools-mismatch'`, `'init-unreadable'`
+  and `'no-init'` the remedy is to use a `claude` version the check passes on,
+  or report the version and lists. A tool name the command would list under a
+  different spelling than `mcp__llm-tools__<tool>` fails the check, closed. A
+  mismatch found while no turn is waiting is logged with the code, the session
+  id and the `reason` only. The call that was still starting the session when
+  the `init` arrived gets the same error (and nothing is logged); a later call
+  on the handle starts a new process, which is checked afresh.
 
 What cannot be told apart:
 
@@ -270,8 +341,9 @@ What cannot be told apart:
   report it as an ordinary 5xx, which is `unavailable`.
 - **A network failure or timeout on Google** is `other`: that SDK throws the
   platform's own fetch error, with no status and no class of its own.
-- **`claude-cli`** reports why it failed only as free text, so everything except
-  its two timeouts is `other` — a login failure included. The text is the
+- **`claude-cli`** reports most failures only as free text, so everything except
+  its two timeouts is `other` — a login failure included, and a tool-set
+  mismatch, which a program tells apart by its `code`. The text is the
   error's own `message`, as it always was.
 - **A 4xx is `invalid-request` whatever its cause** — a malformed request, an
   unknown model and an over-long prompt are not distinguished.
