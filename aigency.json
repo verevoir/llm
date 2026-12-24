@@ -15,6 +15,14 @@
       "timeoutMs": 120000
     },
     {
+      "name": "check-names",
+      "kind": "gate",
+      "command": ["npm", "run", "check-names"],
+      "description": "Fails when two tracked file names differ only by case, naming each group. It asks git for the listing; no model, no network.",
+      "blocking": true,
+      "timeoutMs": 60000
+    },
+    {
       "name": "typecheck",
       "kind": "gate",
       "command": ["npm", "run", "typecheck"],

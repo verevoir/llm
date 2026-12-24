@@ -1011,6 +1011,10 @@ the work — the executor gets a legible "advisor unavailable" result and
 carries on. The advisor's own adapter emits its model span as usual, so
 `setModelSpanSink` sees both sides of the pair.
 
+## Checks
+
+`npm run check-names` fails when two tracked file names differ only by case (`Docs/a.md` and `docs/a.md`), because a folder on macOS or Windows cannot hold both.
+
 ## See also
 
 - [`llms.txt`](./llms.txt) — LLM-agent-facing description of this package.
